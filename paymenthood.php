@@ -195,7 +195,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
             if (!$selectedUserCurrency) {
                 if ($method->payment_currency == -1) {
-                    $mainframe = JFactory::getApplication();
+                    $mainframe = Factory::getApplication();
                     $selectedUserCurrency = $mainframe->getUserStateFromRequest("virtuemart_currency_id", 'virtuemart_currency_id', vRequest::getInt('virtuemart_currency_id', $vendor_currencies['vendor_currency']));
                 } else {
                     $selectedUserCurrency = $method->payment_currency;
@@ -241,7 +241,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return $plugin->payment_name;
         }
 
-        $logo    = JUri::root(true) . '/media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png';
+        $logo    = Uri::root(true) . '/media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png';
         $logoEsc = htmlspecialchars($logo, ENT_QUOTES, 'UTF-8');
 
         $configuredName = isset($plugin->payment_name) ? trim((string) $plugin->payment_name) : '';
@@ -302,7 +302,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
         // ── Build VM "view=vmplg" URLs ──────────────────────────────────────
         $Itemid    = (int) vRequest::getInt('Itemid', 0);
-        $siteBase  = JURI::root();
+        $siteBase  = Uri::root();
 
         $returnUrl = $siteBase . 'index.php?option=com_virtuemart&view=vmplg&task=pluginresponsereceived'
             . '&on=' . urlencode($orderNumber) . '&pm=' . $methodId . '&Itemid=' . $Itemid;
@@ -724,15 +724,15 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     protected function checkConditions($cart, $method, $cart_prices)
     {
         if (!empty($method->publishup)) {
-            $nowDate    = JFactory::getDate();
-            $publish_up = JFactory::getDate($method->publishup);
+            $nowDate    = Factory::getDate();
+            $publish_up = Factory::getDate($method->publishup);
             if ($publish_up->toUnix() > $nowDate->toUnix()) {
                 return false;
             }
         }
         if (!empty($method->publishdown)) {
-            $nowDate      = JFactory::getDate();
-            $publish_down = JFactory::getDate($method->publishdown);
+            $nowDate      = Factory::getDate();
+            $publish_down = Factory::getDate($method->publishdown);
             if ($publish_down->toUnix() <= $nowDate->toUnix()) {
                 return false;
             }

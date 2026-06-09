@@ -8,6 +8,8 @@
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Service;
 
+defined('_JEXEC') or die;
+
 use Exception;
 use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Log\Log;

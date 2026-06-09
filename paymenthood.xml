@@ -78,6 +78,12 @@
         </fieldset>
     </config>
 
+    <updateservers>
+        <server type="extension" priority="2" name="Paymenthood Updates">
+            https://extensions.paymenthood.com/updates/plg_vmpayment_paymenthood.xml
+        </server>
+    </updateservers>
+
     <!--
         VirtueMart per-payment-method config. Rendered in
         VirtueMart -> Shop -> Payment Methods -> [method] -> Configuration.
