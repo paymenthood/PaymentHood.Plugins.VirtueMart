@@ -24,7 +24,7 @@
  *   (never trust the body), and the order status is updated idempotently with
  *   updateStatusForOneOrder. This replaces the old com_ajax webhook endpoint.
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  * @copyright 2024-2026 Paymenthood
  */
 

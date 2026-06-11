@@ -5,7 +5,7 @@
  * NOTE: Order status sync is handled directly in paymenthood.php (syncVmOrderStatus)
  *       because it depends on plugin params and VirtueMart tables.
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Helper;

@@ -3,7 +3,7 @@
  * Paymenthood Log Viewer Field
  * Renders: debug log file path with monospace styling
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Field;

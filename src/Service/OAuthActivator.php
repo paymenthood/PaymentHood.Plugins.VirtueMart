@@ -11,7 +11,7 @@
  * Reads/writes credentials directly to #__extensions and logs every critical stage
  * (see INTEGRATION_GUIDE.md Section 21).
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Service;

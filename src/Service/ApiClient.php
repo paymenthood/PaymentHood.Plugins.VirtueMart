@@ -3,7 +3,7 @@
  * Paymenthood API Client
  * Platform-agnostic HTTP client for all Paymenthood API calls
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Service;

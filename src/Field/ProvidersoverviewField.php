@@ -3,7 +3,7 @@
  * Paymenthood Providers Overview Field
  * Renders: 5-column provider icon grid fetched from public API (cached 24h)
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Field;

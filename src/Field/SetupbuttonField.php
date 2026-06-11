@@ -3,7 +3,7 @@
  * Paymenthood Admin Setup Field
  * Renders: OAuth connect card (disconnected) or gateway status cards (connected)
  *
- * @license GPL-3.0-or-later
+ * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
 
 namespace PaymentHood\Plugin\Payment\Paymenthood\Field;
