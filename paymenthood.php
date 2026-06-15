@@ -44,6 +44,12 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /** @var array|null Cached active credentials (from global #__extensions params) */
     private $activeCredentials = null;
 
+    /** @var array|null Per-request cache of the checkout-methods API response */
+    private $checkoutMethodsCache = null;
+
+    /** @var bool Whether renderPluginName should append the provider icon strip */
+    private $renderProviderIcons = false;
+
     function __construct(&$subject, $config)
     {
         parent::__construct($subject, $config);
@@ -110,7 +116,13 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     public function plgVmDisplayListFEPayment(VirtueMartCart $cart, $selected, &$htmlIn)
     {
-        return $this->displayListFE($cart, $selected, $htmlIn);
+        // Render the provider icon strip inside the branded card only while building
+        // the checkout payment-method list (not when the name is stored at confirm time).
+        $this->renderProviderIcons = true;
+        $result = $this->displayListFE($cart, $selected, $htmlIn);
+        $this->renderProviderIcons = false;
+
+        return $result;
     }
 
     public function plgVmOnSelectedCalculatePricePayment(VirtueMartCart $cart, array &$cart_prices, &$cart_prices_name)
@@ -253,18 +265,191 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $configuredDesc = isset($plugin->payment_desc) ? trim((string) $plugin->payment_desc) : '';
         $desc = $configuredDesc !== ''
             ? $configuredDesc
-            : "Pay securely by card or local payment methods. You'll be redirected to Paymenthood to complete your payment.";
+            : "You'll be redirected to Paymenthood to complete your payment.";
         $descEsc = htmlspecialchars($desc, ENT_QUOTES, 'UTF-8');
 
+        // Live provider icons (credit card + connected providers) — only in the
+        // frontend checkout list, never when the name is stored at confirm time.
+        $iconsHtml = ($this->renderProviderIcons && !$this->needsSetup())
+            ? $this->renderCheckoutMethodIcons()
+            : '';
+
+        // Sandbox badge — shown only when the active environment is sandbox; never in live.
+        $sandboxBadge = '';
+        if (!$this->needsSetup() && !empty($this->getActiveCredentials()['sandbox_flag'])) {
+            $sandboxBadge = '<span style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;'
+                . 'padding:2px 8px;border-radius:6px;background:rgba(251,191,36,.15);'
+                . 'border:1px solid rgba(251,191,36,.4);color:#b45309;font-size:10px;font-weight:700;'
+                . 'letter-spacing:.04em;text-transform:uppercase;vertical-align:middle">'
+                . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"'
+                . ' stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width:11px;height:11px;flex-shrink:0">'
+                . '<path d="M12 9v4"/>'
+                . '<path d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214'
+                . 'a1.914 1.914 0 0 0 1.636-2.87L13.637 3.59a1.914 1.914 0 0 0-3.274 0z"/>'
+                . '<path d="M12 17h.01"/></svg>Sandbox</span>';
+        }
+
         return '<span class="vmpayment_name ph-pay-method" '
-            . 'style="display:inline-flex;align-items:center;gap:12px;vertical-align:middle;text-align:left">'
+            . 'style="position:relative;display:block;width:100%;'
+            . 'box-sizing:border-box;text-align:left;line-height:1.35">'
+            // Paymenthood logo — pinned to the top-right of the card.
             . '<img src="' . $logoEsc . '" alt="Paymenthood" '
-            . 'style="height:34px;width:auto;max-width:170px;object-fit:contain;flex:0 0 auto">'
-            . '<span style="display:inline-flex;flex-direction:column;line-height:1.35">'
-            . '<span style="font-weight:600;color:#0f172a">' . $titleEsc . '</span>'
-            . '<span style="font-size:12px;color:#64748b;max-width:440px">' . $descEsc . '</span>'
+            . 'style="position:absolute;top:0;right:0;height:22px;width:auto;max-width:110px;'
+            . 'object-fit:contain;opacity:.85">'
+            // Title + description: pad right so the text clears the absolute logo.
+            . '<span style="display:block;padding-right:120px">'
+            . '<span style="display:block;font-size:11px;font-weight:500;color:#94a3b8">' . $titleEsc . $sandboxBadge . '</span>'
+            . '<span style="display:block;font-size:11px;color:#94a3b8">' . $descEsc . '</span>'
             . '</span>'
+            // Provider icons: full card width (NOT constrained by the logo padding).
+            . $iconsHtml
             . '</span>';
+    }
+
+    /**
+     * Build the provider icon strip from the checkout-methods API response.
+     *
+     * Rules (per INTEGRATION_GUIDE §8.6 / §8.4):
+     *   - "CreditCard"          → render a single generic credit-card SVG tile.
+     *   - "ProviderHostedPage"  → render one <img> per provider (Stripe, PayPal, …)
+     *                             using iconUri1 (colour) or iconUri2 (mono) fallback.
+     *
+     * SVG icons are served by Azure Blob Storage which can return the wrong MIME
+     * type (application/octet-stream); a tiny one-time JS helper re-wraps them as
+     * image/svg+xml blobs so the <img> tags render. Icons are non-critical: any
+     * failure renders nothing rather than blocking checkout.
+     */
+    private function renderCheckoutMethodIcons(): string
+    {
+        $methods = $this->getCheckoutMethods();
+        if (empty($methods)) {
+            return '';
+        }
+
+        $tiles = '';
+        foreach ($methods as $group) {
+            if (!is_array($group)) {
+                continue;
+            }
+            $checkoutMethod = (string) ($group['checkoutMethod'] ?? '');
+            $items          = $group['paymentCheckoutMethodItems'] ?? [];
+
+            if ($checkoutMethod === 'CreditCard') {
+                $tiles .= '<span class="ph-pm-cc" title="Credit/Debit Card">'
+                    . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="18"'
+                    . ' fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
+                    . '<rect x="1" y="4" width="22" height="16" rx="2" ry="2"/>'
+                    . '<line x1="1" y1="10" x2="23" y2="10"/>'
+                    . '<line x1="5" y1="15" x2="9" y2="15"/>'
+                    . '</svg></span>';
+            } elseif ($checkoutMethod === 'ProviderHostedPage' && is_array($items)) {
+                foreach ($items as $item) {
+                    $provider = $item['paymentProfile']['paymentProvider'] ?? null;
+                    if (!is_array($provider)) {
+                        continue;
+                    }
+                    $iconUrl = (string) ($provider['iconUri1'] ?? $provider['iconUri2'] ?? '');
+                    $name    = (string) ($provider['provider'] ?? '');
+
+                    // XSS guard: only allow https:// or data:image/ icon URLs.
+                    if ($iconUrl === ''
+                        || (strpos($iconUrl, 'https://') !== 0 && strpos($iconUrl, 'data:image/') !== 0)) {
+                        continue;
+                    }
+
+                    $urlEsc  = htmlspecialchars($iconUrl, ENT_QUOTES, 'UTF-8');
+                    $nameEsc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+                    $tiles .= '<img src="' . $urlEsc . '" alt="' . $nameEsc . '" title="' . $nameEsc . '" '
+                        . 'class="ph-pm-ico" loading="lazy" decoding="async">';
+                }
+            }
+        }
+
+        if ($tiles === '') {
+            return '';
+        }
+
+        $this->registerCheckoutIconAssets();
+
+        return '<span class="ph-pm-icons">' . $tiles . '</span>';
+    }
+
+    /**
+     * Fetch (and per-request cache) the checkout-methods API response.
+     */
+    private function getCheckoutMethods(): array
+    {
+        if ($this->checkoutMethodsCache !== null) {
+            return $this->checkoutMethodsCache;
+        }
+        if ($this->needsSetup()) {
+            return $this->checkoutMethodsCache = [];
+        }
+
+        $methods = $this->api()->fetchCheckoutMethods();
+        return $this->checkoutMethodsCache = is_array($methods) ? $methods : [];
+    }
+
+    /**
+     * Register the icon-strip CSS and the Azure-SVG MIME fix JS once per page.
+     */
+    private function registerCheckoutIconAssets(): void
+    {
+        static $registered = false;
+        if ($registered) {
+            return;
+        }
+        $registered = true;
+
+        $doc = Factory::getDocument();
+
+        $doc->addStyleDeclaration(
+            // Full-width row; tiles wrap only when they truly cannot fit.
+            '.ph-pm-icons{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:10px;width:100%}'
+            // Shared tile chrome. Fixed tile height + box-sizing so the inner logo
+            // area is identical for every provider.
+            . '.ph-pm-icons .ph-pm-ico,.ph-pm-icons .ph-pm-cc{display:inline-flex;align-items:center;'
+            . 'justify-content:center;height:34px;box-sizing:border-box;background:#fff;border:1.5px solid #e2e8f0;'
+            . 'border-radius:9px;box-shadow:0 1px 2px rgba(15,23,42,.06)}'
+            // Logos: every icon renders at the SAME height (34px tile − 12px padding = 22px);
+            // width follows the aspect ratio. This makes Stripe, Authorize.net, etc. visually equal.
+            . '.ph-pm-icons img.ph-pm-ico{width:auto;max-width:96px;padding:6px 9px;object-fit:contain}'
+            . '.ph-pm-icons .ph-pm-cc{padding:0 10px;color:#1e293b}'
+            . '.ph-pm-icons .ph-pm-cc svg{height:22px;width:auto}'
+            // Mobile: same idea, scaled down (30px tile − 10px padding = 20px logo height).
+            . '@media (max-width:480px){'
+            . '.ph-pm-icons{gap:6px}'
+            . '.ph-pm-icons .ph-pm-ico,.ph-pm-icons .ph-pm-cc{height:30px;border-radius:8px}'
+            . '.ph-pm-icons img.ph-pm-ico{max-width:74px;padding:5px 7px}'
+            . '.ph-pm-icons .ph-pm-cc{padding:0 8px}'
+            . '.ph-pm-icons .ph-pm-cc svg{height:20px}'
+            . '}'
+        );
+
+        // Azure Blob serves .svg as application/octet-stream; browsers refuse to
+        // render those via <img>. Re-fetch each svg and re-wrap as image/svg+xml.
+        $doc->addScriptDeclaration(
+            '(function(){'
+            . 'function fix(){'
+            .   'if(!window.fetch||!window.Blob||!URL.createObjectURL){return;}'
+            .   'document.querySelectorAll(".ph-pm-icons img.ph-pm-ico").forEach(function(img){'
+            .     'var src=img.getAttribute("src")||"";'
+            .     'if(!src||src.slice(0,5)==="blob:"||src.slice(0,5)==="data:"){return;}'
+            .     'if(src.split("?")[0].toLowerCase().slice(-4)!==".svg"){return;}'
+            .     'fetch(src,{mode:"cors",credentials:"omit"}).then(function(r){'
+            .       'var ct=(r.headers.get("content-type")||"").toLowerCase();'
+            .       'if(ct.indexOf("svg")!==-1){return null;}'
+            .       'return r.text();'
+            .     '}).then(function(text){'
+            .       'if(!text){return;}'
+            .       'var url=URL.createObjectURL(new Blob([text],{type:"image/svg+xml"}));'
+            .       'if(img.getAttribute("src")===src){img.src=url;}'
+            .     '}).catch(function(){});'
+            .   '});'
+            . '}'
+            . 'if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",fix);}else{fix();}'
+            . '})();'
+        );
     }
 
     // =========================================================================
