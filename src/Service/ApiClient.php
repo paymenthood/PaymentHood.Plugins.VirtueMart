@@ -59,39 +59,43 @@ class ApiClient
     }
 
     /**
-     * Exchange short-lived authorization code for persistent app credentials
+     * Complete a connect: trade the console's authorization code (it lives one minute), together with
+     * the code verifier this shop kept, for the license and a key of each of its two apps.
      *
-     * @param string $licenseId License UUID from Paymenthood
-     * @param string $authCode  Authorization code (short-lived JWT)
-     * @return array|null Array with [licenseId, isSandbox, appId, authorizationCode] or null on error
+     * Only the HTTP status, or the error of a call that failed, is logged here. The request holds the
+     * code and the verifier, and the answer holds the API keys and the webhook signing secrets: none
+     * of them is ever written to a log.
+     *
+     * @param string $licenseId         License UUID the console sent back
+     * @param string $authorizationCode The console's authorization code, sent as the Bearer token
+     * @param string $codeVerifier      The secret whose SHA-256 was this connect's code challenge
+     * @return array ['code' => HTTP status, 0 when the call itself failed; 'data' => decoded JSON body or null]
      */
-    public function fetchLicense(string $licenseId, string $authCode): ?array
+    public function createConnection(string $licenseId, string $authorizationCode, string $codeVerifier): array
     {
         try {
-            $url = $this->appApiUrl . '/api/licenses/' . urlencode($licenseId);
+            $url = $this->appApiUrl . '/api/licenses/' . rawurlencode($licenseId) . '/connections';
 
-            $response = HttpFactory::getHttp()->get($url, [
-                'Accept'        => 'text/plain',
-                'Authorization' => 'Bearer ' . $authCode,
-            ], 10);
+            $response = HttpFactory::getHttp()->post($url, json_encode(['codeVerifier' => $codeVerifier]), [
+                'Content-Type'  => 'application/json',
+                'Accept'        => 'application/json',
+                'Authorization' => 'Bearer ' . $authorizationCode,
+            ], 15);
 
-            if ($response->code !== 200) {
-                $this->log("fetchLicense failed: HTTP {$response->code}", 'warning');
-                return null;
+            $code = (int) $response->code;
+            $data = json_decode((string) $response->body, true);
+
+            if ($code !== 200) {
+                $this->log("createConnection HTTP {$code}", 'warning');
             }
 
-            $data = json_decode($response->body, true);
-
-            if (!is_array($data)) {
-                $this->log('fetchLicense: invalid JSON response', 'warning');
-                return null;
-            }
-
-            // Response is array of license objects
-            return $data;
-        } catch (Exception $e) {
-            $this->log('fetchLicense exception: ' . $e->getMessage(), 'error');
-            return null;
+            return ['code' => $code, 'data' => is_array($data) ? $data : null];
+        } catch (\Throwable $e) {
+            // The message of a transport error names the host or the timeout; should one ever quote
+            // the request, the code and the verifier are cut out of it first.
+            $message = str_replace([$authorizationCode, $codeVerifier], '[removed]', $e->getMessage());
+            $this->log('createConnection exception: ' . get_class($e) . ': ' . $message, 'error');
+            return ['code' => 0, 'data' => null];
         }
     }
 
@@ -289,7 +293,8 @@ class ApiClient
 
             return true;
         } catch (Exception $e) {
-            $this->log('registerWebhookSecret exception: ' . $e->getMessage(), 'error');
+            // Should the error ever quote the request, the webhook secret is cut out of it first.
+            $this->log('registerWebhookSecret exception: ' . str_replace($secret, '[removed]', $e->getMessage()), 'error');
             return false;
         }
     }
@@ -327,10 +332,15 @@ class ApiClient
     }
 
     /**
-     * Log message
+     * Log message. The client's own API key is cut out of it first: the error of a failed call may
+     * quote the request, and a key must never reach the log.
      */
     private function log(string $message, string $level = 'info')
     {
+        if ($this->token !== '') {
+            $message = str_replace($this->token, '[removed]', $message);
+        }
+
         if ($this->logger && is_callable($this->logger)) {
             call_user_func($this->logger, $message, $level);
         }

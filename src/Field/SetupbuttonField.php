@@ -1,7 +1,8 @@
 <?php
 /**
  * Paymenthood Admin Setup Field
- * Renders: OAuth connect card (disconnected) or gateway status cards (connected)
+ * Renders: connect card (not connected) or the connected license with its gateway status cards.
+ * Runs the admin's connect actions: Connect, the return from Paymenthood's console, Disconnect.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
@@ -13,11 +14,12 @@ defined('_JEXEC') or die;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
 use Joomla\CMS\Http\HttpFactory;
-use Joomla\CMS\Language\Text;
+use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
-use PaymentHood\Plugin\Payment\Paymenthood\Service\OAuthActivator;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
 
 class SetupbuttonField extends FormField
 {
@@ -26,34 +28,39 @@ class SetupbuttonField extends FormField
     const PANEL_URL           = 'https://console.paymenthood.com';
     const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
 
+    /** POST field that names the admin's action: 'connect' or 'disconnect' */
+    const TASK_PARAM = 'paymenthood_task';
+
     public function getLabel(): string
     {
         return '';
     }
 
+    /**
+     * Joomla sets this field up to show the settings, and also to check them when they are saved.
+     * A connection that an older version left among the settings is carried over to its new place
+     * right here (ConnectionStore::load()), before a Save can write the settings without it.
+     */
+    public function setup(\SimpleXMLElement $element, $value, $group = null)
+    {
+        $result = parent::setup($element, $value, $group);
+
+        try {
+            ConnectionStore::load();
+        } catch (\Throwable $e) {
+            // The settings must open and save whatever happens here; load() runs again at the next request.
+        }
+
+        return $result;
+    }
+
     public function getInput(): string
     {
-        $this->loadAssets();
+        // An admin's action or the return from the console comes first. It always ends in a
+        // redirect, so a plain rendering of this page starts nothing and changes nothing.
+        $this->handleConnectRequest();
 
-        // Unconditional diagnostic: proves the field actually runs on this page and
-        // shows exactly which params arrived on the OAuth return. If this line does
-        // NOT appear in the log after loading the settings page, the new code is not
-        // installed (reinstall / clear opcache). If it appears WITHOUT licenseId on
-        // the return, the redirect did not land here with the expected params.
-        $diagInput = Factory::getApplication()->input;
-        PaymentHelper::log(
-            sprintf(
-                'Settings field rendered | option=%s view=%s task=%s hasLicenseId=%d hasAuthCode=%d query=%s',
-                $diagInput->getCmd('option', ''),
-                $diagInput->getCmd('view', ''),
-                $diagInput->getCmd('task', ''),
-                $diagInput->getString('licenseId', '') !== '' ? 1 : 0,
-                $diagInput->getString('authorizationCode', '') !== '' ? 1 : 0,
-                Uri::getInstance()->toString(['query'])
-            ),
-            'debug',
-            'field.render'
-        );
+        $this->loadAssets();
 
         // Root-relative ('/joomla5/media/…') so assets inherit the page scheme.
         // Absolute Uri::root() emits http:// behind an HTTPS reverse proxy / tunnel,
@@ -62,70 +69,104 @@ class SetupbuttonField extends FormField
         $logoLight = $logoBase . 'paymenthood-logo-light.png';
         $logoDark  = $logoBase . 'paymenthood-logo-dark.png';
 
-        // Flash messages from activation
-        $session   = Factory::getApplication()->getSession();
-        $flashMsg  = (string) $session->get('ph_activation_msg', '');
-        $flashErr  = (string) $session->get('ph_activation_err', '');
-        $session->set('ph_activation_msg', '');
-        $session->set('ph_activation_err', '');
-
-        // ── OAuth return handling ────────────────────────────────────────────
-        // CRITICAL: payment-group plugins are NOT imported at onAfterRoute time in
-        // Joomla (only the `system` group is), so the plugin's own onAfterRoute never
-        // fires on this com_plugins admin page. This field DOES run here, so the OAuth
-        // return (licenseId + authorizationCode) must be handled from here.
-        $savedParams = null;
-        $input       = Factory::getApplication()->input;
-        $oauthLid    = $input->getString('licenseId', '');
-        $oauthCode   = $input->getString('authorizationCode', '');
-
-        if ($oauthLid !== '' && $oauthCode !== '') {
-            $result = (new OAuthActivator())->activate($oauthLid, $oauthCode);
-            if ($result['error'] !== '') {
-                $flashErr = $result['error'];
-            } elseif ($result['status'] === 'ok' && $result['message'] !== '') {
-                // Only announce a genuine new connection. The 'skip' case
-                // ("Paymenthood already connected.") must not show an alert.
-                $flashMsg = $result['message'];
-            }
-            if (!empty($result['params'])) {
-                $savedParams = $result['params'];
-            }
-        }
-
-        // Connection state MUST come from the shared DB params (the single source of
-        // truth), NOT $this->form->getValue() — the com_plugins edit form is bound from
-        // per-session user-state that differs between domains (e.g. localhost vs. an
-        // HTTPS tunnel have separate cookies/sessions), which made the same plugin show
-        // "connected" on one URL and "disconnected" on the other.
-        $stored       = is_array($savedParams) ? $savedParams : $this->loadStoredParams();
-        $licenseId    = (string) ($stored['license_id'] ?? '');
-        $sandboxAppId = (string) ($stored['sandbox_app_id'] ?? '');
-        $sandboxToken = (string) ($stored['sandbox_token'] ?? '');
-        $liveAppId    = (string) ($stored['live_app_id'] ?? '');
-        $liveToken    = (string) ($stored['live_token'] ?? '');
-
-        $isConnected = $licenseId !== '' && ($sandboxAppId !== '' || $liveAppId !== '');
+        // Connection state MUST come from the database (the single source of truth), NOT from
+        // $this->form->getValue(): the com_plugins edit form is bound from per-session user-state
+        // that differs between domains (e.g. localhost vs. an HTTPS tunnel have separate
+        // cookies/sessions), which made the same plugin show "connected" on one URL and
+        // "disconnected" on the other. The connection is no field of this form at all: its keys
+        // must not be printed into the page.
+        $connection = ConnectionStore::load();
 
         $html = $this->renderLocalhostWarning();
 
-        if ($flashErr !== '') {
-            $html .= '<div class="alert alert-danger mb-3" role="alert">'
-                . htmlspecialchars($flashErr, ENT_QUOTES, 'UTF-8') . '</div>';
-        }
-        if ($flashMsg !== '') {
-            $html .= '<div class="alert alert-success mb-3" role="alert">'
-                . htmlspecialchars($flashMsg, ENT_QUOTES, 'UTF-8') . '</div>';
-        }
-
-        if (!$isConnected) {
-            $setupUrl = $this->buildSetupUrl();
-            $html .= $this->renderDisconnectedCard($logoLight, $logoDark, $setupUrl);
+        if ($connection === []) {
+            $html .= $this->renderDisconnectedCard($logoLight, $logoDark);
         } else {
-            $html .= $this->renderConnectedCard($logoLight, $logoDark, $sandboxAppId, $sandboxToken, $liveAppId, $liveToken);
+            $html .= $this->renderConnectedCard($logoLight, $logoDark, $connection);
         }
 
         return $html;
+    }
+
+    // ── Connect actions ──────────────────────────────────────────────────────
+
+    /**
+     * Run the admin's connect action, if this request is one, and redirect.
+     *
+     * CRITICAL: payment-group plugins are NOT imported on the com_plugins admin pages (only the
+     * `system` group is), so the plugin's own class never runs here. This field DOES run here, and
+     * only here: Joomla shows this page to a logged-in administrator who may manage and edit
+     * plugins and who opened this plugin for editing. So the admin's actions are handled from here:
+     *
+     *   - POST paymenthood_task=connect     start a connect, then go to Paymenthood's console
+     *   - POST paymenthood_task=disconnect  remove the connection
+     *   - GET  …&paymenthood_state=…        the console sent the browser back: complete the connect
+     *
+     * ConnectService checks the client, the user, the right and the form token again for itself.
+     * Every action ends in a redirect to the plain settings address, so no code or state stays in
+     * the address bar and a reload repeats nothing.
+     */
+    private function handleConnectRequest(): void
+    {
+        $app   = Factory::getApplication();
+        $input = $app->getInput();
+
+        $task       = self::requestString($input->post, self::TASK_PARAM);
+        $isCallback = $input->get->get(ConnectService::STATE_PARAM, null, 'raw') !== null;
+
+        if ($task === 'connect') {
+            $result = (new ConnectService())->start();
+        } elseif ($task === 'disconnect') {
+            $result = (new ConnectService())->disconnect();
+        } elseif ($task === '' && $isCallback) {
+            $result = (new ConnectService())->complete(
+                self::requestString($input->get, ConnectService::STATE_PARAM),
+                self::requestString($input->get, 'licenseId'),
+                self::requestString($input->get, 'authorizationCode'),
+                self::requestString($input->get, 'error') !== ''
+            );
+        } else {
+            return;
+        }
+
+        foreach ($result['messages'] as $message) {
+            $app->enqueueMessage($message['text'], $message['type']);
+        }
+
+        if ($result['redirect'] !== '') {
+            $app->redirect($result['redirect']);
+            return;
+        }
+
+        $settingsUrl = ConnectService::settingsUrl();
+        $app->redirect(Route::_($settingsUrl !== '' ? $settingsUrl : 'index.php?option=com_plugins&view=plugins', false));
+    }
+
+    /**
+     * A request value exactly as it was sent, or '' when it is missing or not a single value.
+     */
+    private static function requestString($source, string $name): string
+    {
+        $value = $source->get($name, '', 'raw');
+
+        return is_string($value) ? $value : '';
+    }
+
+    /**
+     * Attributes of the element that holds the action buttons: where setupbutton.js posts an action
+     * to, and the name of Joomla's form token it sends along. The token is the one every admin form
+     * of this session already carries; the server checks it before it does anything.
+     */
+    private function actionAttributes(): string
+    {
+        $settingsUrl = ConnectService::settingsUrl();
+
+        if ($settingsUrl === '') {
+            return '';
+        }
+
+        return ' data-ph-action-url="' . htmlspecialchars(Route::_($settingsUrl, false), ENT_QUOTES, 'UTF-8') . '"'
+            . ' data-ph-token="' . htmlspecialchars(Session::getFormToken(), ENT_QUOTES, 'UTF-8') . '"';
     }
 
     // ── Asset loading ────────────────────────────────────────────────────────
@@ -149,74 +190,6 @@ class SetupbuttonField extends FormField
         $doc->addStyleSheet($urlBase . 'css/setupbutton.css' . $ver('css/setupbutton.css'));
         $doc->addStyleSheet($urlBase . 'css/providers.css' . $ver('css/providers.css'));
         $doc->addScript($urlBase . 'js/setupbutton.js' . $ver('js/setupbutton.js'));
-    }
-
-    // ── URL helpers ──────────────────────────────────────────────────────────
-
-    private function buildSetupUrl(): string
-    {
-        // IMPORTANT: return to the edit VIEW (view=plugin&layout=edit), NOT the
-        // controller task (task=plugin.edit). A task triggers a server-side redirect
-        // to the view and DROPS all extra query params — including the licenseId /
-        // authorizationCode the console appends — so the field would never see them.
-        $returnUrl = Uri::base() . 'index.php?option=com_plugins&view=plugin&layout=edit'
-            . '&extension_id=' . $this->getExtensionId()
-            . '&' . Session::getFormToken() . '=1';
-
-        $setupUrl = self::PANEL_URL . '/auth/signin'
-            . '?returnUrl=' . urlencode($returnUrl)
-            . '&grantAuthorization=true';
-
-        PaymentHelper::log('Built OAuth setup URL | returnUrl=' . $returnUrl, 'debug', 'oauth.url');
-
-        return $setupUrl;
-    }
-
-    /**
-     * Read the plugin's saved params (decoded) directly from #__extensions.
-     * Source of truth for connection state — independent of session/form binding,
-     * so every domain (localhost, tunnel) renders an identical connected/disconnected state.
-     */
-    private function loadStoredParams(): array
-    {
-        try {
-            $db    = Factory::getDbo();
-            $query = $db->getQuery(true)
-                ->select($db->quoteName('params'))
-                ->from($db->quoteName('#__extensions'))
-                ->where($db->quoteName('element') . ' = ' . $db->quote('paymenthood'))
-                ->where($db->quoteName('type')    . ' = ' . $db->quote('plugin'))
-                ->where($db->quoteName('folder')  . ' = ' . $db->quote('vmpayment'));
-            $db->setQuery($query);
-            $json = (string) $db->loadResult();
-            $arr  = json_decode($json, true);
-            return is_array($arr) ? $arr : [];
-        } catch (\Throwable $e) {
-            PaymentHelper::logThrowable('field.params', $e);
-            return [];
-        }
-    }
-
-    private function getExtensionId(): int
-    {
-        static $id = null;
-        if ($id !== null) {
-            return $id;
-        }
-        try {
-            $db    = Factory::getDbo();
-            $query = $db->getQuery(true)
-                ->select($db->quoteName('extension_id'))
-                ->from($db->quoteName('#__extensions'))
-                ->where($db->quoteName('element') . ' = ' . $db->quote('paymenthood'))
-                ->where($db->quoteName('type')    . ' = ' . $db->quote('plugin'))
-                ->where($db->quoteName('folder')  . ' = ' . $db->quote('vmpayment'));
-            $db->setQuery($query);
-            $id = (int) ($db->loadResult() ?: 0);
-        } catch (\Exception $e) {
-            $id = 0;
-        }
-        return $id;
     }
 
     // ── Localhost / private-network warning ──────────────────────────────────
@@ -264,12 +237,14 @@ HTML;
 
     // ── Disconnected card ────────────────────────────────────────────────────
 
-    private function renderDisconnectedCard(string $logoLight, string $logoDark, string $setupUrl): string
+    private function renderDisconnectedCard(string $logoLight, string $logoDark): string
     {
         $logoLightEsc = htmlspecialchars($logoLight, ENT_QUOTES, 'UTF-8');
         $logoDarkEsc  = htmlspecialchars($logoDark,  ENT_QUOTES, 'UTF-8');
-        $setupUrlEsc  = htmlspecialchars($setupUrl,  ENT_QUOTES, 'UTF-8');
+        $actionAttrs  = $this->actionAttributes();
 
+        // The button is no link to the console: it posts the "connect" action (setupbutton.js),
+        // and only that request makes a state and sends the browser on.
         return <<<HTML
 <div class="card mb-3 ph-card-disconnected ph-is-loading">
     <div class="card-header ph-card-disconnected-header d-flex align-items-center gap-3 fw-semibold p-3">
@@ -280,33 +255,51 @@ HTML;
         <span class="ph-card-disconnected-title">Action required: connect your Paymenthood account</span>
     </div>
     <div class="card-body ph-card-disconnected-body p-3">
-        <p class="mb-3">This plugin is not connected yet. Click the button below to sign in to your Paymenthood account and grant access.</p>
-        <a href="{$setupUrlEsc}" class="btn btn-primary">
-            &#128279;&nbsp;Connect to Paymenthood
-        </a>
+        <p class="mb-3">This plugin is not connected yet. Click the button below to sign in to your Paymenthood account and choose the license this shop belongs to.</p>
+        <div class="ph-connect-actions"{$actionAttrs}>
+            <button type="button" class="btn btn-primary" data-ph-task="connect">
+                &#128279;&nbsp;Connect to Paymenthood
+            </button>
+        </div>
     </div>
 </div>
 HTML;
     }
 
-    // ── Connected card (logo + gateway status cards) ─────────────────────────
+    // ── Connected card (license, app ids, gateway status cards, actions) ─────
 
-    private function renderConnectedCard(
-        string $logoLight,
-        string $logoDark,
-        string $sandboxAppId,
-        string $sandboxToken,
-        string $liveAppId,
-        string $liveToken
-    ): string {
+    /**
+     * @param array $connection The stored connection (ConnectionStore::load()). Only the license's
+     *                          name and the three ids are printed; the API keys are used on the
+     *                          server alone, to ask each app for its gateway state.
+     */
+    private function renderConnectedCard(string $logoLight, string $logoDark, array $connection): string
+    {
         $logoLightEsc = htmlspecialchars($logoLight, ENT_QUOTES, 'UTF-8');
         $logoDarkEsc  = htmlspecialchars($logoDark,  ENT_QUOTES, 'UTF-8');
+        $actionAttrs  = $this->actionAttributes();
 
-        $sandboxState = $this->getGatewayState($sandboxAppId, $sandboxToken);
-        $liveState    = $this->getGatewayState($liveAppId, $liveToken);
+        $licenseId    = $connection['license_id'];
+        $licenseName  = $connection['license_name'] !== '' ? $connection['license_name'] : $licenseId;
+        $sandboxAppId = $connection['sandbox_app_id'];
+        $liveAppId    = $connection['live_app_id'];
+
+        $licenseNameEsc  = htmlspecialchars($licenseName,  ENT_QUOTES, 'UTF-8');
+        $licenseIdEsc    = htmlspecialchars($licenseId,    ENT_QUOTES, 'UTF-8');
+        $liveAppIdEsc    = htmlspecialchars($liveAppId,    ENT_QUOTES, 'UTF-8');
+        $sandboxAppIdEsc = htmlspecialchars($sandboxAppId, ENT_QUOTES, 'UTF-8');
+
+        $sandboxState = $this->getGatewayState($sandboxAppId, $connection['sandbox_token']);
+        $liveState    = $this->getGatewayState($liveAppId, $connection['live_token']);
 
         $sbCard   = $this->renderGatewayCard('sandbox', $sandboxAppId, $sandboxState);
         $liveCard = $this->renderGatewayCard('live', $liveAppId, $liveState);
+
+        $disconnectConfirm = htmlspecialchars(
+            'Disconnect this shop from Paymenthood? It takes no Paymenthood payments until it is connected again.',
+            ENT_QUOTES,
+            'UTF-8'
+        );
 
         return <<<HTML
 <div class="card mb-3 ph-card-connected">
@@ -315,12 +308,24 @@ HTML;
             <img src="{$logoLightEsc}" class="ph-logo ph-logo--on-light" alt="Paymenthood" loading="eager" decoding="async">
             <img src="{$logoDarkEsc}"  class="ph-logo ph-logo--on-dark"  alt="" aria-hidden="true" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-connected-title">Paymenthood account connected</span>
+        <span class="ph-card-connected-title">Connected to license <strong>{$licenseNameEsc}</strong></span>
     </div>
     <div class="card-body p-3">
+        <dl class="ph-connection-details">
+            <dt>License ID</dt>
+            <dd>{$licenseIdEsc}</dd>
+            <dt>Live app ID</dt>
+            <dd>{$liveAppIdEsc}</dd>
+            <dt>Sandbox app ID</dt>
+            <dd>{$sandboxAppIdEsc}</dd>
+        </dl>
         <div class="ph-gateway-apps">
             {$sbCard}
             {$liveCard}
+        </div>
+        <div class="ph-connect-actions"{$actionAttrs}>
+            <button type="button" class="btn btn-outline-primary" data-ph-task="connect">Connect to another license</button>
+            <button type="button" class="btn btn-outline-danger" data-ph-task="disconnect" data-ph-confirm="{$disconnectConfirm}">Disconnect</button>
         </div>
     </div>
 </div>
@@ -379,23 +384,22 @@ HTML;
 
         $btnText = match ($state) {
             'ready'      => 'Manage Gateways',
-            'incomplete' => 'Complete Setup',
-            default      => 'Connect to Paymenthood',
+            default      => 'Complete Setup',
         };
-
-        if ($state !== 'disconnected' && $appId !== '') {
-            $btnUrl   = htmlspecialchars(self::PANEL_URL . '/' . urlencode($appId) . '/gateways', ENT_QUOTES, 'UTF-8');
-            $btnTarget = ' target="_blank" rel="noopener noreferrer"';
-        } else {
-            $btnUrl   = htmlspecialchars($this->buildSetupUrl(), ENT_QUOTES, 'UTF-8');
-            $btnTarget = '';
-        }
 
         $btnClass = match ($state) {
             'ready'      => 'btn btn-sm btn-primary ph-gateway-card__action',
             'incomplete' => 'btn btn-sm btn-warning ph-gateway-card__action',
             default      => 'btn btn-sm btn-outline-secondary ph-gateway-card__action',
         };
+
+        if ($state !== 'disconnected' && $appId !== '') {
+            $btnUrl = htmlspecialchars(self::PANEL_URL . '/' . urlencode($appId) . '/gateways', ENT_QUOTES, 'UTF-8');
+            $action = '<a class="' . $btnClass . '" href="' . $btnUrl . '" target="_blank" rel="noopener noreferrer">' . $btnText . '</a>';
+        } else {
+            // No link of its own: connecting is the card's own action below, a POST with the form token.
+            $action = '';
+        }
 
         return <<<HTML
 <div class="ph-gateway-card ph-gateway-card--{$mode} ph-gateway-card--{$state} ph-is-loading">
@@ -412,7 +416,7 @@ HTML;
             <span class="ph-gateway-card__dot"></span>
             <span>{$statusLabel}</span>
         </div>
-        <a class="{$btnClass}" href="{$btnUrl}"{$btnTarget}>{$btnText}</a>
+        {$action}
     </div>
 </div>
 HTML;

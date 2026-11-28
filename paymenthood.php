@@ -33,6 +33,7 @@ defined('_JEXEC') or die();
 use Joomla\CMS\Factory;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 
 class plgVmPaymentPaymenthood extends vmPSPlugin
@@ -1112,8 +1113,10 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Read the global plugin params JSON directly from #__extensions
-     * (folder changed from 'payment' to 'vmpayment').
+     * Read the plugin's global settings directly from #__extensions
+     * (folder changed from 'payment' to 'vmpayment'): the sandbox/live choice from the
+     * settings form's params JSON, and the connection (app ids, API keys, webhook secrets),
+     * which ConnectionStore keeps outside that form.
      */
     private function loadGlobalParams(): array
     {
@@ -1128,7 +1131,12 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $db->setQuery($query);
             $json = (string) $db->loadResult();
             $arr  = json_decode($json, true);
-            return is_array($arr) ? $arr : [];
+
+            // Of the form's params only the sandbox/live choice is used here. A connection that a
+            // version up to 2.0.13 left there is carried over to its new place by ConnectionStore::load().
+            $settings = ['sandbox' => is_array($arr) ? ($arr['sandbox'] ?? 1) : 1];
+
+            return $settings + ConnectionStore::load();
         } catch (\Throwable $e) {
             $this->log('loadGlobalParams error: ' . $e->getMessage(), 'error', 'creds.read');
             return [];
@@ -1435,9 +1443,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     // =========================================================================
 
     /**
-     * Append one structured event line to the plugin log.
-     * Format: [YYYY-MM-DD HH:MM:SS] [LEVEL] [stage] message
-     * Path is intentionally kept unchanged (plg_payment_paymenthood.log).
+     * Write one structured event line to the plugin log (see PaymentHelper::log):
+     * plg_vmpayment_paymenthood.php in Joomla's log folder.
      */
     public function log(string $message, string $level = 'info', string $stage = ''): void
     {

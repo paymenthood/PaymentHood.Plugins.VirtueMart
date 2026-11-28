@@ -1,12 +1,56 @@
 /**
  * Paymenthood Admin Setup Button & Card Interactions
- * Handles: dark-mode logo switching, responsive grid sync, SVG MIME fix, connected-only visibility
+ * Handles: connect / disconnect actions, dark-mode logo switching, responsive grid sync, SVG MIME fix
  */
 
 document.addEventListener('DOMContentLoaded', function () {
 
-    // Inputs for connected-only visibility (Joomla naming convention)
-    var licenseInput = document.querySelector('input[name="jform[params][license_id]"]');
+    // Connect / Connect to another license / Disconnect.
+    // Each is a request of its own, posted apart from the settings form the buttons sit in: a form
+    // cannot hold another form, and the settings form's Save must not carry an action. The request
+    // holds the action's name and Joomla's form token, nothing else; the server checks the token and
+    // the admin's rights before it does anything. Nothing happens until a button is pressed.
+    var initConnectActions = function () {
+        document.querySelectorAll('.ph-connect-actions [data-ph-task]').forEach(function (button) {
+            button.addEventListener('click', function () {
+                var holder      = button.closest('.ph-connect-actions');
+                var actionUrl   = holder ? holder.getAttribute('data-ph-action-url') : '';
+                var tokenName   = holder ? holder.getAttribute('data-ph-token') : '';
+                var confirmText = button.getAttribute('data-ph-confirm');
+
+                if (!actionUrl || !tokenName) { return; }
+                if (confirmText && !window.confirm(confirmText)) { return; }
+
+                // One press, one request.
+                holder.querySelectorAll('button').forEach(function (b) { b.disabled = true; });
+
+                var form = document.createElement('form');
+                form.method = 'post';
+                form.action = actionUrl;
+                form.target = '_top'; // also when the settings are open in a modal frame
+                form.style.display = 'none';
+
+                var addField = function (name, value) {
+                    var input = document.createElement('input');
+                    input.type  = 'hidden';
+                    input.name  = name;
+                    input.value = value;
+                    form.appendChild(input);
+                };
+
+                addField('paymenthood_task', button.getAttribute('data-ph-task'));
+                addField(tokenName, '1');
+
+                document.body.appendChild(form);
+                form.submit();
+            });
+        });
+
+        // Back from the console through the browser's history: the buttons work again.
+        window.addEventListener('pageshow', function () {
+            document.querySelectorAll('.ph-connect-actions button').forEach(function (b) { b.disabled = false; });
+        });
+    };
 
     // Dark-mode detection
     var isDarkTheme = function () {
@@ -129,22 +173,6 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     };
 
-    // Connected-only visibility sync
-    var connectedRows = [];
-
-    document.querySelectorAll('.ph-connected-only').forEach(function (element) {
-        var row = element.closest('.control-group, .control-wrapper, .mb-3, .field-spacer, .form-group')
-                || element.closest('fieldset, .controls, .control-field');
-        if (row) { connectedRows.push(row); }
-    });
-
-    var syncVisibility = function () {
-        var isConnected = licenseInput ? licenseInput.value.trim() !== '' : false;
-        connectedRows.forEach(function (row) {
-            row.style.display = isConnected ? '' : 'none';
-        });
-    };
-
     // Skeleton release helpers
     var whenImageSettles = function (img, cb) {
         if (!img || (img.complete && img.currentSrc)) { cb(); return; }
@@ -212,6 +240,7 @@ document.addEventListener('DOMContentLoaded', function () {
     };
 
     // Boot
+    initConnectActions();
     initCardRows();
     initProviderImages();
     fixSvgImages();
@@ -225,13 +254,5 @@ document.addEventListener('DOMContentLoaded', function () {
             new ResizeObserver(syncProviderGrid).observe(card);
         });
     }
-
-    if (!licenseInput) { return; }
-
-    syncVisibility();
-
-    var observer = new MutationObserver(syncVisibility);
-    observer.observe(licenseInput, { attributes: true, attributeFilter: ['value'] });
-    licenseInput.addEventListener('change', syncVisibility);
 
 });

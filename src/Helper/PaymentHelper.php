@@ -12,10 +12,31 @@ namespace PaymentHood\Plugin\Payment\Paymenthood\Helper;
 
 defined('_JEXEC') or die;
 
+use Joomla\CMS\Factory;
+use Joomla\CMS\Log\Log;
+
 class PaymentHelper
 {
     /** Terminal payment states (will not change further) */
     const TERMINAL_STATES = ['captured', 'failed', 'disputed', 'refunded'];
+
+    /** Joomla log category of every line this plugin writes */
+    const LOG_CATEGORY = 'plg_vmpayment_paymenthood';
+
+    /**
+     * The plugin's log file, in Joomla's log folder. The name ends in .php on purpose: Joomla starts
+     * such a log with a die() line, so a web server that reaches the folder never serves its content.
+     */
+    const LOG_FILE = 'plg_vmpayment_paymenthood.php';
+
+    /**
+     * The log of versions up to 2.0.13, relative to JPATH_ADMINISTRATOR: a plain .log file in a folder
+     * the web server may serve, with an admin's form token and connect codes in it.
+     */
+    const LEGACY_LOG_FILE = '/logs/plg_payment_paymenthood.log';
+
+    /** @var bool Whether this request has registered the plugin's logger with Joomla */
+    private static $loggerRegistered = false;
 
     /**
      * Detect if URL is localhost or private IP (used for webhook delivery warning)
@@ -89,48 +110,62 @@ class PaymentHelper
     }
 
     /**
-     * Build OAuth setup URL (redirect to Paymenthood panel)
-     */
-    public static function buildOAuthSetupUrl(string $returnUrl): string
-    {
-        return 'https://console.paymenthood.com/auth/signin'
-            . '?returnUrl=' . urlencode($returnUrl)
-            . '&grantAuthorization=true';
-    }
-
-    /**
-     * Append one structured event line to the plugin log.
-     * Format: [YYYY-MM-DD HH:MM:SS] [LEVEL] [stage] message
+     * Write one structured event line to the plugin log, through Joomla's logger.
+     * Line: date/time, priority, then "[stage] message".
      * See INTEGRATION_GUIDE.md Section 21 (Logging & Observability Standard).
+     *
+     * Never pass in an authorization code, a code verifier, a connect state, an API key, a webhook
+     * token or signing secret, or a whole callback address or query string. License and app ids are fine.
      */
     public static function log(string $message, string $level = 'info', string $stage = ''): void
     {
-        $dir = JPATH_ADMINISTRATOR . '/logs';
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0755, true);
-        }
-        $logFile  = $dir . '/plg_payment_paymenthood.log';
         $stageTag = $stage !== '' ? '[' . $stage . '] ' : '';
-        $line     = sprintf(
-            "[%s] [%s] %s%s%s",
-            date('Y-m-d H:i:s'),
-            strtoupper($level),
-            $stageTag,
-            $message,
-            PHP_EOL
-        );
 
-        $written = @file_put_contents($logFile, $line, FILE_APPEND | LOCK_EX);
+        // One event, one line: a value that came in with a request cannot start a line of its own.
+        $line = $stageTag . str_replace(["\r", "\n"], ' ', $message);
 
-        // If our own file is not writable (permissions), never lose the event —
-        // fall back to PHP's error_log (Apache/PHP error log) so it is still visible.
-        if ($written === false) {
-            @error_log('[plg_payment_paymenthood] ' . trim($line));
+        try {
+            self::registerLogger();
+            Log::add($line, self::logPriority($level), self::LOG_CATEGORY);
+        } catch (\Throwable $e) {
+            // If Joomla's log cannot be written (permissions), never lose the event, and never break a
+            // payment over it: fall back to PHP's error_log (Apache/PHP error log) so it is still visible.
+            @error_log('[' . self::LOG_CATEGORY . '] [' . strtoupper($level) . '] ' . $line);
         }
     }
 
     /**
-     * Log a caught throwable: class + file:line at ERROR, full stack at DEBUG.
+     * Full path of the plugin's log file, in the log folder of Joomla's global configuration.
+     */
+    public static function logFilePath(): string
+    {
+        $folder = (string) Factory::getApplication()->get('log_path', JPATH_ADMINISTRATOR . '/logs');
+
+        return rtrim($folder, '/\\') . '/' . self::LOG_FILE;
+    }
+
+    /**
+     * Delete the plain-text log that versions up to 2.0.13 wrote (see LEGACY_LOG_FILE).
+     * Returns whether the file is gone.
+     */
+    public static function removeLegacyLogFile(): bool
+    {
+        $legacy = JPATH_ADMINISTRATOR . self::LEGACY_LOG_FILE;
+
+        if (!is_file($legacy)) {
+            return true;
+        }
+
+        @unlink($legacy);
+        clearstatcache(true, $legacy);
+
+        return !is_file($legacy);
+    }
+
+    /**
+     * Log a caught throwable: message, class + file:line at ERROR, the call stack at DEBUG.
+     * Not for a failure of a call that was given a key or a code: a database or HTTP error's message
+     * may quote the statement or the request. Log such a failure by its class alone.
      */
     public static function logThrowable(string $stage, \Throwable $e): void
     {
@@ -139,7 +174,67 @@ class PaymentHelper
             'error',
             $stage
         );
-        self::log('stacktrace: ' . $e->getTraceAsString(), 'debug', $stage);
+        self::log('stacktrace: ' . self::traceWithoutArguments($e), 'debug', $stage);
+    }
+
+    /**
+     * Give the plugin's log category its own file with Joomla, once per request.
+     */
+    private static function registerLogger(): void
+    {
+        if (self::$loggerRegistered) {
+            return;
+        }
+        self::$loggerRegistered = true;
+
+        self::removeLegacyLogFile();
+
+        // DEBUG lines (the call stack of a caught error) are written only while Joomla's own
+        // debug mode is on; the plugin has no debug setting of its own.
+        $priorities = (defined('JDEBUG') && JDEBUG) ? Log::ALL : Log::ALL & ~Log::DEBUG;
+
+        Log::addLogger(
+            ['text_file' => self::LOG_FILE, 'text_entry_format' => "{DATETIME}\t{PRIORITY}\t{MESSAGE}"],
+            $priorities,
+            [self::LOG_CATEGORY]
+        );
+    }
+
+    private static function logPriority(string $level): int
+    {
+        switch (strtolower($level)) {
+            case 'error':
+                return Log::ERROR;
+            case 'warning':
+                return Log::WARNING;
+            case 'debug':
+                return Log::DEBUG;
+            default:
+                return Log::INFO;
+        }
+    }
+
+    /**
+     * The call stack as file:line and function names alone. getTraceAsString() also prints the start
+     * of every argument, and an argument may be an API key or a connect code.
+     */
+    private static function traceWithoutArguments(\Throwable $e): string
+    {
+        $frames = [];
+
+        foreach ($e->getTrace() as $index => $frame) {
+            $frames[] = sprintf(
+                '#%d %s:%s %s%s%s()',
+                $index,
+                $frame['file'] ?? '[internal]',
+                $frame['line'] ?? '?',
+                $frame['class'] ?? '',
+                $frame['type'] ?? '',
+                $frame['function'] ?? ''
+            );
+        }
+
+        return implode(' ', $frames);
     }
 
     /**

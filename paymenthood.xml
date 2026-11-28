@@ -30,10 +30,15 @@
     </languages>
 
     <!--
-        Joomla global config: renders the OAuth connect UI in
-        System -> Plugins -> Paymenthood. The OAuth credentials
-        (license/app/token/webhook secrets) are stored here, globally,
-        in #__extensions. Per-method order-status mapping lives in <vmconfig>.
+        Joomla global config: renders the connect UI in
+        System -> Plugins -> Paymenthood. Per-method order-status mapping
+        lives in <vmconfig>.
+
+        The connection itself (license, app ids, API keys, webhook secrets)
+        is NOT a field of this form, and must never become one: every field
+        here is printed into the admin page and posted back on Save. It is
+        kept in the custom_data column of the plugin's row in #__extensions,
+        which no form touches (src/Service/ConnectionStore.php).
 
         addfieldprefix tells Joomla where to find custom field classes:
             type="Setupbutton"       -> src/Field/SetupbuttonField.php
@@ -45,15 +50,6 @@
         <fieldset name="basic" label="PLG_VMPAYMENT_PAYMENTHOOD_BASIC"
                   addfieldprefix="PaymentHood\Plugin\Payment\Paymenthood\Field">
 
-            <!-- Hidden credential fields - stored programmatically, never rendered as visible inputs -->
-            <field name="license_id"             type="hidden" default="" />
-            <field name="sandbox_app_id"          type="hidden" default="" />
-            <field name="sandbox_token"           type="hidden" default="" />
-            <field name="sandbox_webhook_secret"  type="hidden" default="" />
-            <field name="live_app_id"             type="hidden" default="" />
-            <field name="live_token"              type="hidden" default="" />
-            <field name="live_webhook_secret"     type="hidden" default="" />
-
             <!-- Sandbox/Live mode toggle (global credential selection) -->
             <field name="sandbox" type="radio"
                    label="PLG_VMPAYMENT_PAYMENTHOOD_SANDBOX_LABEL"
@@ -63,7 +59,7 @@
                 <option value="0">PLG_VMPAYMENT_PAYMENTHOOD_LIVE</option>
             </field>
 
-            <!-- OAuth Connect Card / Gateway Status Cards -->
+            <!-- Connect card / connected license, gateway status cards, Disconnect -->
             <field name="setup_button" type="Setupbutton" default=""
                    label="PLG_VMPAYMENT_PAYMENTHOOD_SETUP"
                    description="PLG_VMPAYMENT_PAYMENTHOOD_SETUP_DESC" />
@@ -73,7 +69,7 @@
                    label="PLG_VMPAYMENT_PAYMENTHOOD_PROVIDERS"
                    description="PLG_VMPAYMENT_PAYMENTHOOD_PROVIDERS_DESC" />
 
-            <!-- Debug log path -->
+            <!-- Log file path -->
             <field name="log_viewer" type="Logviewer" default=""
                    label="PLG_VMPAYMENT_PAYMENTHOOD_LOG_LABEL" />
 

@@ -97,6 +97,35 @@
 }
 
 /* ============================================================
+   Connected license: its ids as text, and the connect actions
+   ============================================================ */
+.ph-connection-details {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+    gap: 0.35rem 1rem;
+    max-width: 720px;
+    margin: 0 0 1.25rem;
+    font-size: 0.875rem;
+}
+
+.ph-connection-details dt {
+    margin: 0;
+    font-weight: 600;
+}
+
+.ph-connection-details dd {
+    margin: 0;
+    font-family: monospace;
+    overflow-wrap: anywhere;
+}
+
+.ph-connect-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+/* ============================================================
    Control group alignment (Joomla-specific layout helper)
    ============================================================ */
 .ph-paymenthood-control-group {
