@@ -292,10 +292,11 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         return '<span class="vmpayment_name ph-pay-method" '
             . 'style="position:relative;display:block;width:100%;'
             . 'box-sizing:border-box;text-align:left;line-height:1.35">'
-            // Paymenthood logo — pinned to the top-right of the card.
+            // Paymenthood logo — pinned to the top-right of the card, on a white plate of its own: it is drawn
+            // for a white ground, and the site template may be dark.
             . '<img src="' . $logoEsc . '" alt="Paymenthood" '
             . 'style="position:absolute;top:0;right:0;height:22px;width:auto;max-width:110px;'
-            . 'object-fit:contain;opacity:.85">'
+            . 'object-fit:contain;opacity:.85;padding:2px 6px;border-radius:4px;background:#fff">'
             // Title + description: pad right so the text clears the absolute logo.
             . '<span style="display:block;padding-right:120px">'
             . '<span style="display:block;font-size:11px;font-weight:500;color:#94a3b8">' . $titleEsc . $sandboxBadge . '</span>'
@@ -881,11 +882,13 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $paymentEsc = htmlspecialchars($paymentId, ENT_QUOTES, 'UTF-8');
         $consoleEsc = htmlspecialchars($consoleUrl, ENT_QUOTES, 'UTF-8');
 
+        // The light artwork, unless the admin itself is dark: the card is the admin's, dark only where Joomla 5.1
+        // and later say so on <html> (data-bs-theme), as Joomla 4 has no dark admin. The system's dark mode
+        // alone put the light artwork on a light card there.
         $doc = Factory::getDocument();
         $doc->addStyleDeclaration(
             '.ph-od-logo{height:52px;width:auto;max-width:230px;object-fit:contain;vertical-align:middle}'
             . '.ph-od-logo--dk{display:none}'
-            . '@media(prefers-color-scheme:dark){.ph-od-logo--lt{display:none}.ph-od-logo--dk{display:inline-block}}'
             . '[data-bs-theme="dark"] .ph-od-logo--lt,.joomla-color-scheme-dark .ph-od-logo--lt{display:none}'
             . '[data-bs-theme="dark"] .ph-od-logo--dk,.joomla-color-scheme-dark .ph-od-logo--dk{display:inline-block}'
         );
