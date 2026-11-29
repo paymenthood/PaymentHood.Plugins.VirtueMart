@@ -31,7 +31,8 @@ class ConnectionStore
      * Every value of a stored connection.
      *   *_token                  the app's API key
      *   *_webhook_secret         the Bearer token the plugin registers with the app, and checks on each webhook
-     *   *_webhook_signing_secret the secret Paymenthood signs the app's webhooks with (stored, not checked yet)
+     *   *_webhook_signing_secret the secret Paymenthood signs the app's webhooks with, whose signature the plugin
+     *                            checks on each webhook (Helper\WebhookSignature)
      */
     const KEYS = [
         'license_id',

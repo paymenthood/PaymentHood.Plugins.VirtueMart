@@ -20,7 +20,8 @@ Paymenthood dashboard, and you switch providers without changing your store.
 - Multi-provider checkout — offer every provider you connect, in one place.
 - One-click connect to a Paymenthood license — no manual API keys.
 - Sandbox + Live credentials stored side by side; switch with one toggle.
-- Server-to-server webhook with `Bearer`-token verification.
+- Server-to-server webhook, checked by its `Bearer` token and its Standard Webhooks signature.
+- Return and cancel pages that act on an order only for its buyer.
 - Authoritative order-status sync (webhook, with a return-page re-check as a fallback).
 - Per-method mapping of VirtueMart order states (pending / success / failed / refunded / cancelled).
 - Accepted-currency restriction per payment method.
@@ -81,9 +82,40 @@ Good to know:
 
 Paymenthood calls the plugin server-to-server with an `Authorization: Bearer <secret>`
 header. A new secret is generated and registered for each app every time the shop is
-connected; the handler verifies it, re-checks the authoritative payment state with Paymenthood, and
-updates the order idempotently. Where a webhook can't reach the store (for example on
-localhost), the plugin falls back to a status re-check on the buyer's return page.
+connected. Each webhook is also signed as the Standard Webhooks specification says
+(`webhook-id`, `webhook-timestamp`, `webhook-signature`), with the app's signing secret, which
+the shop receives when it connects.
+
+The handler checks the token of the active app (sandbox or live), then the signature with that
+app's signing secret, and that it was made at most 5 minutes from the shop's clock. Only then
+does it read the webhook. One that fails gets HTTP 401 and changes nothing, and the log says
+why. It then re-checks the authoritative payment state with Paymenthood, and updates the order
+idempotently. Where a webhook can't reach the store (for example on localhost), the plugin
+falls back to a status re-check on the buyer's return page.
+
+- VirtueMart passes every payment plugin's notifications to every payment plugin. One that
+  does not name a Paymenthood payment method (`pm`), such as an IPN of VirtueMart's PayPal, is
+  left alone: no answer, no status code, no log line.
+- A shop connected by an earlier version has no signing secret: its webhooks are checked by
+  their token alone, and the log says so for each. Connect again (**Connect to another
+  license**, then the same license) to fetch the secret.
+- A signing secret rotated at the Paymenthood console fails every webhook until the shop is
+  connected again the same way.
+- Keep the server's clock right: a webhook signed more than 5 minutes off is refused.
+
+## The buyer's pages
+
+The return page (the result card) and the cancel page take the order from their address. The
+addresses the plugin makes for the buyer also carry a proof: an HMAC of the order number and
+the order's own pass (VirtueMart's `order_pass`), keyed with the site's secret (`$secret` in
+Joomla's `configuration.php`). Both pages check it before anything else. Without it they show
+"This payment link is not valid. Please return to the shop." with HTTP 403, and do nothing with
+the order: no status synced or changed, no order shown, no cart emptied. A link made by an
+earlier version has no proof and is refused; the webhook still settles its order.
+
+The cancel page cancels only an order still in the method's pending status, never one paid,
+confirmed, refunded or cancelled already. A site whose secret is empty starts no Paymenthood
+payment, as none of its links could be proven.
 
 ## Log
 

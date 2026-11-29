@@ -15,14 +15,21 @@
  *   "pending" (status_pending) before the redirect; the authoritative status
  *   change happens on return (plgVmOnPaymentResponseReceived) and via the
  *   webhook (plgVmOnPaymentNotification), both of which re-verify with the API.
+ *   The return and cancel addresses carry the proof that whoever opens them is
+ *   the order's buyer (Helper\BuyerLinkProof); both pages check it before
+ *   anything else, and without it do nothing with the order.
  *
  * Webhook/notify approach:
  *   VirtueMart's native task=notify (view=vmplg) maps to
- *   plgVmOnPaymentNotification(). The webhook body (php://input JSON) is
- *   Bearer-token validated against the stored global webhook_secret, the order
- *   is resolved via referenceId, the payment is RE-VERIFIED against the API
- *   (never trust the body), and the order status is updated idempotently with
- *   updateStatusForOneOrder. This replaces the old com_ajax webhook endpoint.
+ *   plgVmOnPaymentNotification(), for every payment plugin: a notify that names
+ *   no Paymenthood method (pm) is another plugin's, and is left alone. Ours
+ *   always names it. The webhook is Bearer-token validated against
+ *   the active app's webhook_secret, then its Standard Webhooks signature is
+ *   checked with that app's signing secret (Helper\WebhookSignature); only then
+ *   is its body (php://input JSON) read. The order is resolved via referenceId,
+ *   the payment is RE-VERIFIED against the API, and the order status is updated
+ *   idempotently with updateStatusForOneOrder. This replaces the old com_ajax
+ *   webhook endpoint.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  * @copyright 2024-2026 Paymenthood
@@ -34,7 +41,9 @@ use Joomla\CMS\Factory;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\WebhookSignature;
 
 class plgVmPaymentPaymenthood extends vmPSPlugin
 {
@@ -480,6 +489,23 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return false;
         }
 
+        // The proof that the return and cancel pages are opened by this order's buyer. Without one no address for
+        // the buyer can be made, so no payment is started: the pages would refuse every return.
+        $proof = BuyerLinkProof::make($orderNumber, (string) ($orderBT->order_pass ?? ''), $this->siteSecret());
+        if ($proof === null) {
+            $this->log(
+                'plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - '
+                    . ($this->siteSecret() === ''
+                        ? 'the site has no secret ($secret in configuration.php is empty), so no payment link can be proven'
+                        : 'the order has no order pass, so no payment link can be proven'),
+                'error',
+                'pay.proof'
+            );
+            // vmError shows its first text to the shop's managers alone, its second to anybody else: the buyer.
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+            return false;
+        }
+
         // Currency resolution (for plugin-table storage + email).
         $this->getPaymentCurrency($this->_currentMethod, $orderBT->payment_currency_id);
         $currency_code_3 = shopFunctions::getCurrencyByID($this->_currentMethod->payment_currency, 'currency_code_3');
@@ -511,18 +537,23 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             'pay.entry'
         );
 
+        // Only now, after the log line: the proof is never written to the log. The webhook address carries none,
+        // as every webhook is signed.
+        $returnUrl .= '&' . BuyerLinkProof::PARAM . '=' . $proof;
+        $cancelUrl .= '&' . BuyerLinkProof::PARAM . '=' . $proof;
+
         // ── Build the hosted-payment payload ────────────────────────────────
         $vmOrder = $this->loadVmOrder($orderId);
         if (!$vmOrder) {
             $this->log('plgVmConfirmedOrder: could not load order ' . $orderId, 'error', 'pay.load');
-            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'));
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
             return false;
         }
 
         $payload = $this->buildHostedPaymentPayload($vmOrder, $returnUrl, $notifyUrl, $cancelUrl);
         if ($payload === null) {
             $this->log('plgVmConfirmedOrder: order amount is zero, order ' . $orderId, 'warning', 'pay.amount');
-            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'));
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
             return false;
         }
 
@@ -530,7 +561,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
         if ($redirectUrl === 'APP_INACTIVE') {
             $this->log('plgVmConfirmedOrder: app inactive, order ' . $orderId, 'warning', 'pay.create');
-            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_SERVICE_UNAVAILABLE_MSG'));
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_SERVICE_UNAVAILABLE_MSG'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
             return false;
         }
 
@@ -541,7 +572,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
         if ($redirectUrl === null || $redirectUrl === '') {
             $this->log('plgVmConfirmedOrder: createHostedPayment returned empty, order ' . $orderId, 'error', 'pay.create');
-            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'));
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
             return false;
         }
 
@@ -597,13 +628,18 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     // Payment response received (buyer returns from hosted page)
     // =========================================================================
 
-    function plgVmOnPaymentResponseReceived(&$html)
+    /**
+     * @param string      $html            The page's content, below its title
+     * @param string|null $paymentResponse The page's title ("Thank you for your order"), where VirtueMart passes it
+     */
+    function plgVmOnPaymentResponseReceived(&$html, &$paymentResponse = null)
     {
         vmLanguage::loadJLang('com_virtuemart_orders', true);
         vmLanguage::loadJLang('com_virtuemart', true);
 
         $paymentmethod_id = vRequest::getInt('pm', 0);
-        $order_number     = vRequest::getString('on', 0);
+        $order_number     = vRequest::getString('on', '');
+        $order_number     = is_string($order_number) ? $order_number : '';
 
         $this->log("Return from hosted page | pm={$paymentmethod_id} on={$order_number}", 'info', 'return.entry');
 
@@ -614,11 +650,23 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return null;
         }
 
-        if (!($virtuemart_order_id = VirtueMartModelOrders::getOrderIdByOrderNumber($order_number))) {
-            $this->log("Return: could not resolve order from on={$order_number}", 'warning', 'return.entry');
-            return null;
+        // The buyer's proof before anything else: without it no status is synced, no order shown, no cart emptied.
+        $order = $this->buyerOrder($order_number, 'Return');
+        if ($order === null) {
+            $message = htmlspecialchars($this->refuseBuyerPage(), ENT_QUOTES, 'UTF-8');
+
+            // The message in place of the page's title, where VirtueMart passes it: no "Thank you for your order".
+            if ($paymentResponse !== null) {
+                $paymentResponse = $message;
+                $html            = '';
+            } else {
+                $html = '<p>' . $message . '</p>';
+            }
+
+            return true;
         }
-        $virtuemart_order_id = (int) $virtuemart_order_id;
+        $virtuemart_order_id = (int) $order['details']['BT']->virtuemart_order_id;
+        $order_number        = (string) $order['details']['BT']->order_number;
 
         // Re-verify with the API (authoritative).
         $apiPayment   = $this->needsSetup() ? null : $this->api()->getPaymentByReference((string) $virtuemart_order_id);
@@ -655,9 +703,21 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     function plgVmOnPaymentNotification()
     {
-        // Resolve the method from the URL (pm) so we can guard correctly.
+        // Only a notify that names a Paymenthood method (pm) is ours: the notify address the plugin gives Paymenthood
+        // always does. VirtueMart sends task=notify to every payment plugin, so any other is another plugin's (the IPN
+        // of VirtueMart's PayPal has no pm at all): left alone, with no output, no status code and no log line.
         $paymentmethod_id = vRequest::getInt('pm', 0);
-        $order_number     = vRequest::getString('on', '');
+        $method           = is_numeric($paymentmethod_id) && (int) $paymentmethod_id > 0
+            ? $this->getVmPluginMethod((int) $paymentmethod_id)
+            : null;
+
+        if (!$method || !$this->selectedThisElement($method->payment_element)) {
+            return null;
+        }
+        $this->_currentMethod = $method;
+        $paymentmethod_id     = (int) $paymentmethod_id;
+        $order_number         = vRequest::getString('on', '');
+        $order_number         = is_string($order_number) ? $order_number : '';
 
         // Entry log — proves the webhook actually reached us. If you trigger a refund
         // and DON'T see this line, the webhook never arrived (delivery/URL/routing),
@@ -670,17 +730,6 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $_SERVER['REMOTE_ADDR'] ?? '?',
             (isset($_SERVER['HTTP_AUTHORIZATION']) || isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) ? 1 : 0
         ), 'info', 'webhook.entry');
-
-        if ($paymentmethod_id) {
-            if (!($this->_currentMethod = $this->getVmPluginMethod($paymentmethod_id))) {
-                $this->log("Webhook: pm={$paymentmethod_id} did not resolve to a method — ignoring", 'warning', 'webhook.entry');
-                return null;
-            }
-            if (!$this->selectedThisElement($this->_currentMethod->payment_element)) {
-                $this->log("Webhook: pm={$paymentmethod_id} is not a Paymenthood method — ignoring", 'info', 'webhook.entry');
-                return null;
-            }
-        }
 
         // ── Bearer-token authentication against the stored global secret ────
         $authHeader = $_SERVER['HTTP_AUTHORIZATION']
@@ -705,9 +754,18 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return true;
         }
 
-        // ── Parse the raw JSON body ─────────────────────────────────────────
+        // ── The signature, before the body is read for anything ─────────────
+        // Signed are the body's bytes as they came, so it is read raw and checked before it is parsed.
         $rawBody = (string) file_get_contents('php://input');
-        $data    = json_decode($rawBody, true);
+
+        if (!$this->acceptWebhookSignature($creds, $rawBody)) {
+            http_response_code(401);
+            echo json_encode(['received' => false, 'error' => 'unauthorized']);
+            return true;
+        }
+
+        // ── Parse the raw JSON body ─────────────────────────────────────────
+        $data = json_decode($rawBody, true);
 
         if (!is_array($data)) {
             http_response_code(400);
@@ -750,21 +808,6 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return true;
         }
 
-        // Resolve the method from the stored plugin row if not provided in the URL.
-        if (empty($this->_currentMethod)) {
-            $mData = $this->getDataByOrderId($refOrderId);
-            if ($mData && !empty($mData->virtuemart_paymentmethod_id)) {
-                $paymentmethod_id   = (int) $mData->virtuemart_paymentmethod_id;
-                $this->_currentMethod = $this->getVmPluginMethod($paymentmethod_id);
-            }
-        }
-        if (empty($this->_currentMethod) || !$this->selectedThisElement($this->_currentMethod->payment_element)) {
-            http_response_code(404);
-            $this->log('Webhook: could not resolve Paymenthood method for order ' . $refOrderId, 'warning', 'webhook.resolve');
-            echo json_encode(['received' => false, 'error' => 'method_not_found']);
-            return true;
-        }
-
         if (empty($order_number)) {
             $om = VmModel::getModel('orders');
             $order_number = (string) $om->getOrderNumber($refOrderId);
@@ -786,7 +829,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
         // Normally we trust the API re-verification. But some gateways keep the
         // payment as 'captured' after a refund and report the refund only in the
-        // (Bearer-authenticated) webhook body. So if the webhook reports a terminal
+        // webhook body (authenticated by its token and, where the shop has the
+        // signing secret, its signature). So if the webhook reports a terminal
         // NEGATIVE state the API hasn't reflected yet, trust the webhook body.
         $negative       = ['refunded', 'failed', 'disputed', 'cancelled', 'canceled'];
         $effectiveState = $apiState;
@@ -812,6 +856,60 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         return true;
     }
 
+    /**
+     * Whether a webhook carries the Standard Webhooks signature of the active app's signing secret: the app whose
+     * webhook token was just checked. A refusal is logged in one line, with its reason alone: never the secret, a
+     * header or the body.
+     *
+     * A shop connected by a version that did not fetch the signing secret has none: its webhooks are taken on their
+     * token alone, as before, and each says so in the log.
+     */
+    private function acceptWebhookSignature(array $creds, string $rawBody): bool
+    {
+        $secret = (string) ($creds['webhook_signing_secret'] ?? '');
+
+        if ($secret === '') {
+            $this->log(
+                'Webhook: signature not checked - no signing secret is stored for the ' . $creds['mode'] . ' app.'
+                    . ' Connecting again (Connect to another license, then the same license) fetches it.',
+                'warning',
+                'webhook.signature'
+            );
+            return true;
+        }
+
+        $allHeaders = function_exists('getallheaders') ? getallheaders() : [];
+        $headers    = WebhookSignature::readHeaders($_SERVER, is_array($allHeaders) ? $allHeaders : []);
+        $result     = WebhookSignature::verify(
+            $secret,
+            $headers['id'],
+            $headers['timestamp'],
+            $headers['signature'],
+            $rawBody,
+            time(),
+            $clockDifference
+        );
+
+        if ($result === WebhookSignature::VALID) {
+            return true;
+        }
+
+        $line = 'Webhook: unauthorized - signature ' . $result;
+        if ($result === WebhookSignature::OUTSIDE_WINDOW) {
+            $line .= sprintf(
+                ' | clockDifference=%+ds (the shop\'s clock minus the signed time; at most %ds either way is taken)',
+                $clockDifference,
+                WebhookSignature::TOLERANCE_SECONDS
+            );
+        } elseif ($result === WebhookSignature::MISMATCH) {
+            $line .= ' | a signing secret rotated at the Paymenthood console fails every webhook until the shop is'
+                . ' connected again (Connect to another license, then the same license)';
+        }
+        $this->log($line, 'warning', 'webhook.signature');
+
+        return false;
+    }
+
     // =========================================================================
     // User payment cancel
     // =========================================================================
@@ -821,19 +919,117 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $order_number     = vRequest::getString('on', '');
         $paymentmethod_id = vRequest::getInt('pm', 0);
 
-        if (empty($order_number) || empty($paymentmethod_id) || !$this->selectedThisByMethodId($paymentmethod_id)) {
+        if (empty($paymentmethod_id) || !$this->selectedThisByMethodId($paymentmethod_id)) {
             return null;
         }
-        if (!($virtuemart_order_id = VirtueMartModelOrders::getOrderIdByOrderNumber($order_number))) {
-            return null;
-        }
+        $this->_currentMethod = $this->getVmPluginMethod($paymentmethod_id);
 
         vmLanguage::loadJLang('com_virtuemart');
+
+        // The buyer's proof before anything else: without it the order is not changed.
+        $order = $this->buyerOrder($order_number, 'Cancel');
+        if ($order === null) {
+            vmWarn($this->refuseBuyerPage());
+            return true;
+        }
+        $virtuemart_order_id = (int) $order['details']['BT']->virtuemart_order_id;
+        $status              = (string) ($order['details']['BT']->order_status ?? '');
+
+        // VirtueMart's handlePaymentUserCancel sets the order's status, with that status' stock moves: back to
+        // Pending in VirtueMart 4, Cancelled in VirtueMart 3 (it removes no order). So only an order still waiting
+        // for its payment is cancelled, never one paid, confirmed, refunded or cancelled already.
+        if (!$this->isAwaitingPayment($status)) {
+            $this->log("Cancel by buyer ignored for order {$virtuemart_order_id}: status {$status} is not waiting for payment", 'info', 'cancel');
+            return true;
+        }
+
         VmInfo(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_CANCELLED'));
         $this->log('Payment cancelled by buyer, order ' . $virtuemart_order_id, 'info', 'cancel');
 
-        $this->handlePaymentUserCancel((int) $virtuemart_order_id);
+        $this->handlePaymentUserCancel($virtuemart_order_id);
         return true;
+    }
+
+    // =========================================================================
+    // A buyer's pages: the proof that the address is the buyer's
+    // =========================================================================
+
+    /**
+     * The order named in the address of a buyer's page (on), when the address also carries the proof that it is
+     * that order's buyer's (BuyerLinkProof): VirtueMart's order (getOrder()), or null. Why it is null is logged
+     * with the order, never the proof.
+     *
+     * @param mixed  $orderNumber The order number as it came in the address
+     * @param string $page        The page, for the log
+     */
+    private function buyerOrder($orderNumber, string $page): ?array
+    {
+        $orderNumber = is_string($orderNumber) ? $orderNumber : '';
+        $orderId     = $orderNumber !== '' ? (int) VirtueMartModelOrders::getOrderIdByOrderNumber($orderNumber) : 0;
+
+        if ($orderId < 1) {
+            $this->log("{$page}: refused - no order " . ($orderNumber !== '' ? $orderNumber : '(none)'), 'warning', 'buyer.proof');
+            return null;
+        }
+
+        $order      = VmModel::getModel('orders')->getOrder($orderId);
+        $orderBT    = $order['details']['BT'] ?? null;
+        $proof      = vRequest::getString(BuyerLinkProof::PARAM, '');
+        $siteSecret = $this->siteSecret();
+
+        if ($siteSecret === '') {
+            // Fail closed: with no secret no proof can be told from a forged one.
+            $this->log("{$page}: refused for order {$orderId} - the site has no secret (\$secret in configuration.php is empty)", 'error', 'buyer.proof');
+            return null;
+        }
+
+        if ($proof === '' || $proof === null) {
+            $this->log("{$page}: refused for order {$orderId} - the address has no proof", 'warning', 'buyer.proof');
+            return null;
+        }
+
+        if (!is_object($orderBT)
+            || !BuyerLinkProof::matches($proof, (string) ($orderBT->order_number ?? ''), (string) ($orderBT->order_pass ?? ''), $siteSecret)) {
+            $this->log("{$page}: refused for order {$orderId} - the proof is wrong", 'warning', 'buyer.proof');
+            return null;
+        }
+
+        return $order;
+    }
+
+    /**
+     * Answer a buyer's page whose address carries no valid proof: HTTP 403. Returns the message to show, which tells
+     * nothing of the order.
+     */
+    private function refuseBuyerPage(): string
+    {
+        Factory::getApplication()->setHeader('status', 403, true);
+
+        return vmText::_('VMPAYMENT_PAYMENTHOOD_LINK_NOT_VALID');
+    }
+
+    /**
+     * Whether an order of the current method still waits for its payment: in the method's pending status, and in
+     * none of the statuses a payment ends in (which the merchant may have mapped to the same code).
+     */
+    private function isAwaitingPayment(string $status): bool
+    {
+        $ended = [
+            $this->getStatusCode('success', 'C'),
+            $this->getStatusCode('refunded', 'R'),
+            $this->getStatusCode('failed', 'X'),
+            $this->getStatusCode('cancelled', 'X'),
+        ];
+
+        return $status === $this->getStatusCode('pending', 'P') && !in_array($status, $ended, true);
+    }
+
+    /**
+     * Joomla's own secret ($secret in configuration.php), the key of every buyer's proof: '' on a site without one.
+     */
+    private function siteSecret(): string
+    {
+        return (string) Factory::getApplication()->get('secret', '');
     }
 
     // =========================================================================
@@ -1096,11 +1292,12 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $prefix    = $isSandbox ? 'sandbox_' : 'live_';
 
         $this->activeCredentials = [
-            'mode'           => $isSandbox ? 'sandbox' : 'live',
-            'app_id'         => (string) ($config[$prefix . 'app_id'] ?? ''),
-            'token'          => (string) ($config[$prefix . 'token'] ?? ''),
-            'webhook_secret' => (string) ($config[$prefix . 'webhook_secret'] ?? ''),
-            'sandbox_flag'   => $isSandbox,
+            'mode'                   => $isSandbox ? 'sandbox' : 'live',
+            'app_id'                 => (string) ($config[$prefix . 'app_id'] ?? ''),
+            'token'                  => (string) ($config[$prefix . 'token'] ?? ''),
+            'webhook_secret'         => (string) ($config[$prefix . 'webhook_secret'] ?? ''),
+            'webhook_signing_secret' => (string) ($config[$prefix . 'webhook_signing_secret'] ?? ''),
+            'sandbox_flag'           => $isSandbox,
         ];
 
         return $this->activeCredentials;
