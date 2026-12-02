@@ -11,7 +11,7 @@ Paymenthood dashboard, and you switch providers without changing your store.
 | PHP | 8.0+ |
 | Plugin | `plg_vmpayment_paymenthood` (group `vmpayment`) |
 | Namespace | `PaymentHood\Plugin\Payment\Paymenthood` |
-| Version | 2.0.13 |
+| Version | 2.1.0 |
 | License | GNU General Public License v3 or later |
 
 ## Features
