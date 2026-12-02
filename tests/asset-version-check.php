@@ -100,6 +100,10 @@ namespace {
         check("$at makes no address of a stylesheet, a script or an image without AssetVersion::url()",
             preg_match("/(?:Uri::root\\([^)]*\\)|\\\$\\w+)\\s*\\.\\s*(?:['\"][^'\"]*\\.(?:css|js|png|webp|svg|jpe?g|gif)['\"]|self::\\w*PATH)/i", $source) !== 1);
         check("$at writes no version into an address by hand", preg_match('/[?&]v(?:er)?=/', $source) !== 1);
+        // a stylesheet or a script reaches Joomla by the address AssetVersion::url() makes, and by no other
+        check("$at gives Joomla no stylesheet or script but by AssetVersion::url()",
+            preg_match('/\b(?:addStyleSheet|addScript)\(\s*+(?!AssetVersion::url\()/', $source) !== 1
+            && preg_match("/\\bregisterAndUse(?:Style|Script)\\(\\s*['\"][^'\"]*['\"]\\s*,\\s*+(?!AssetVersion::url\\()/", $source) !== 1);
     }
 
     check('the plugin\'s PHP files are found', $count > 3);
