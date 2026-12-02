@@ -41,6 +41,7 @@ use Joomla\CMS\Factory;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\WebhookSignature;
@@ -263,7 +264,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return $plugin->payment_name;
         }
 
-        $logo    = Uri::root(true) . '/media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png';
+        $logo    = AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png');
         $logoEsc = htmlspecialchars($logo, ENT_QUOTES, 'UTF-8');
 
         $configuredName = isset($plugin->payment_name) ? trim((string) $plugin->payment_name) : '';
@@ -1073,9 +1074,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             . '/payments/detail?appId=' . urlencode($creds['app_id'])
             . '&paymentId=' . urlencode($paymentId);
 
-        $logoBase   = Uri::root(true) . '/media/plg_vmpayment_paymenthood/images/logos/';
-        $logoLight  = htmlspecialchars($logoBase . 'paymenthood-logo-light.png', ENT_QUOTES, 'UTF-8');
-        $logoDark   = htmlspecialchars($logoBase . 'paymenthood-logo-dark.png', ENT_QUOTES, 'UTF-8');
+        $logoLight  = htmlspecialchars(AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png'), ENT_QUOTES, 'UTF-8');
+        $logoDark   = htmlspecialchars(AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-dark.png'), ENT_QUOTES, 'UTF-8');
         $paymentEsc = htmlspecialchars($paymentId, ENT_QUOTES, 'UTF-8');
         $consoleEsc = htmlspecialchars($consoleUrl, ENT_QUOTES, 'UTF-8');
 

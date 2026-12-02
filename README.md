@@ -126,10 +126,22 @@ content. No key, secret or connect code is written to it. The call stack of an e
 only while Joomla's **Debug System** is on. The plain-text log that earlier versions wrote
 (`administrator/logs/plg_payment_paymenthood.log`) is deleted the first time the plugin logs.
 
+## Development
+
+The plugin's own checks run with plain PHP, with no Joomla:
+
+```
+php tests/webhook-order-check.php
+php tests/asset-version-check.php
+```
+
+Every stylesheet, script and image the plugin serves gets its address from `AssetVersion::url()`, which adds the file's version (`?v=`, its time, which an install or an update writes anew), so a shop's caches and its visitors' browsers take the new files with the update. `tests/asset-version-check.php` fails when an address is written by hand.
+
 ## Support
 
 - **Email:** support@paymenthood.com
-- **Docs:** <https://docs.paymenthood.com>
+- **Installation guide:** <https://www.paymenthood.com/integrations/virtuemart/installation/>
+- **Developers:** <https://www.paymenthood.com/developer/>
 
 ## License
 
@@ -137,11 +149,11 @@ GNU General Public License v3 or later. See `LICENSE.txt`.
 
 ## About PaymentHood
 
-[PaymentHood](https://www.paymenthood.com) is a payment orchestration platform that connects your store to 30+ payment providers through a single free, open-source plugin — with automatic routing, failover, webhook verification and server-side confirmation handled for you. Add or switch providers from a dashboard without touching code.
+[PaymentHood](https://www.paymenthood.com) is a payment orchestration platform that connects your store to 40+ payment providers through a single free, open-source plugin — with automatic routing, failover, webhook verification and server-side confirmation handled for you. Add or switch providers from a dashboard without touching code.
 
-- 🔌 **One integration, 30+ providers** — PayPal, Stripe, Adyen, Paystack, Razorpay, Binance Pay and more
+- 🔌 **One integration, 40+ providers** — PayPal, Stripe, Adyen, Paystack, Razorpay, Binance Pay and more
 - 🆓 **Free & open-source** — no per-transaction fee from PaymentHood; you pay only your provider's processing fees
 - 🔁 **Automatic routing & failover** between providers
 - 🛡️ **Signed webhooks + server-side verification** built in
 
-**Links:** [Website](https://www.paymenthood.com) · [VirtueMart integration](https://www.paymenthood.com/integrations/virtuemart/) · [Docs](https://docs.paymenthood.com) · [All integrations](https://www.paymenthood.com/integrations/) · [Create a free account](https://console.paymenthood.com/auth/signup)
+**Links:** [Website](https://www.paymenthood.com) · [VirtueMart integration](https://www.paymenthood.com/integrations/virtuemart/) · [Developers](https://www.paymenthood.com/developer/) · [All integrations](https://www.paymenthood.com/integrations/) · [Create a free account](https://www.paymenthood.com/pricing/)

@@ -17,6 +17,7 @@ use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
@@ -62,12 +63,8 @@ class SetupbuttonField extends FormField
 
         $this->loadAssets();
 
-        // Root-relative ('/joomla5/media/…') so assets inherit the page scheme.
-        // Absolute Uri::root() emits http:// behind an HTTPS reverse proxy / tunnel,
-        // which the browser then blocks as mixed content.
-        $logoBase  = Uri::root(true) . '/media/plg_vmpayment_paymenthood/images/logos/';
-        $logoLight = $logoBase . 'paymenthood-logo-light.png';
-        $logoDark  = $logoBase . 'paymenthood-logo-dark.png';
+        $logoLight = AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png');
+        $logoDark  = AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-dark.png');
 
         // Connection state MUST come from the database (the single source of truth), NOT from
         // $this->form->getValue(): the com_plugins edit form is bound from per-session user-state
@@ -173,23 +170,10 @@ class SetupbuttonField extends FormField
 
     private function loadAssets(): void
     {
-        $doc      = Factory::getApplication()->getDocument();
-        $urlBase  = Uri::root(true) . '/media/plg_vmpayment_paymenthood/';
-        $pathBase = JPATH_ROOT . '/media/plg_vmpayment_paymenthood/';
-
-        // Cache-busting token from the file's mtime. Without this, a CDN/proxy in
-        // front of the site (e.g. a Cloudflare tunnel) caches css/js by URL and keeps
-        // serving stale assets after an update — so the same page renders differently
-        // through the tunnel than on localhost. The mtime changes on every update,
-        // forcing every cache layer to refetch.
-        $ver = static function (string $rel) use ($pathBase): string {
-            $file = $pathBase . $rel;
-            return is_file($file) ? '?v=' . filemtime($file) : '';
-        };
-
-        $doc->addStyleSheet($urlBase . 'css/setupbutton.css' . $ver('css/setupbutton.css'));
-        $doc->addStyleSheet($urlBase . 'css/providers.css' . $ver('css/providers.css'));
-        $doc->addScript($urlBase . 'js/setupbutton.js' . $ver('js/setupbutton.js'));
+        $doc = Factory::getApplication()->getDocument();
+        $doc->addStyleSheet(AssetVersion::url('media/plg_vmpayment_paymenthood/css/setupbutton.css'));
+        $doc->addStyleSheet(AssetVersion::url('media/plg_vmpayment_paymenthood/css/providers.css'));
+        $doc->addScript(AssetVersion::url('media/plg_vmpayment_paymenthood/js/setupbutton.js'));
     }
 
     // ── Localhost / private-network warning ──────────────────────────────────

@@ -541,6 +541,7 @@ namespace {
 
     define('JPATH_ADMINISTRATOR', '/nonexistent/administrator');
     define('JPATH_PLUGINS', '/nonexistent/plugins');
+    define('JPATH_ROOT', '/nonexistent');
 
     // What getallheaders() returns on a web server: here what the check put there. (PHP's command line has none.)
     if (!function_exists('getallheaders')) {
