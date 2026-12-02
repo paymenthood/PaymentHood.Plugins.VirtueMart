@@ -633,7 +633,7 @@ shop('captured');
 $answer = webhook(captured(), signed(captured(), World::LIVE_SIGNING_SECRET));
 check('signed with the other app\'s secret: refused, nothing about any order read or changed', refusedUntouched($answer));
 check('the one log line gives the reason and says a rotated secret needs a new connect', strpos(signatureLines()[0] ?? '', 'signature mismatch') !== false
-    && strpos(signatureLines()[0] ?? '', 'rotated') !== false && strpos(signatureLines()[0] ?? '', 'Connect to another license') !== false);
+    && strpos(signatureLines()[0] ?? '', 'rotated') !== false && strpos(signatureLines()[0] ?? '', 'Connect to another project') !== false);
 
 shop('captured');
 $headers = signed(captured(), World::SANDBOX_SIGNING_SECRET);
@@ -682,7 +682,7 @@ World::$row->custom_data = json_encode(World::connection(false));
 $answer = webhook(captured(), []);
 check('a shop connected without a signing secret takes the token alone, as before', $answer[0] === 200 && World::$orders[ORDER_ID]->order_status === 'C');
 check('and each webhook says in the log that signatures are not checked, and how to fetch the secret', count(signatureLines()) === 1
-    && strpos(signatureLines()[0], 'signature not checked') !== false && strpos(signatureLines()[0], 'Connect to another license, then the same license') !== false);
+    && strpos(signatureLines()[0], 'signature not checked') !== false && strpos(signatureLines()[0], 'Connect to another project, then the same project') !== false);
 
 shop('captured');
 $oldLink = buyerQuery('pluginresponsereceived');

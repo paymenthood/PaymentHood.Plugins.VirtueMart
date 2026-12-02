@@ -871,7 +871,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         if ($secret === '') {
             $this->log(
                 'Webhook: signature not checked - no signing secret is stored for the ' . $creds['mode'] . ' app.'
-                    . ' Connecting again (Connect to another license, then the same license) fetches it.',
+                    . ' Connecting again (Connect to another project, then the same project) fetches it.',
                 'warning',
                 'webhook.signature'
             );
@@ -903,7 +903,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             );
         } elseif ($result === WebhookSignature::MISMATCH) {
             $line .= ' | a signing secret rotated at the Paymenthood console fails every webhook until the shop is'
-                . ' connected again (Connect to another license, then the same license)';
+                . ' connected again (Connect to another project, then the same project)';
         }
         $this->log($line, 'warning', 'webhook.signature');
 

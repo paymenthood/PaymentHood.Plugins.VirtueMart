@@ -60,21 +60,21 @@ class ApiClient
 
     /**
      * Complete a connect: trade the console's authorization code (it lives one minute), together with
-     * the code verifier this shop kept, for the license and a key of each of its two apps.
+     * the code verifier this shop kept, for the project and a key of each of its two apps.
      *
      * Only the HTTP status, or the error of a call that failed, is logged here. The request holds the
      * code and the verifier, and the answer holds the API keys and the webhook signing secrets: none
      * of them is ever written to a log.
      *
-     * @param string $licenseId         License UUID the console sent back
+     * @param string $projectId         Project UUID the console sent back
      * @param string $authorizationCode The console's authorization code, sent as the Bearer token
      * @param string $codeVerifier      The secret whose SHA-256 was this connect's code challenge
      * @return array ['code' => HTTP status, 0 when the call itself failed; 'data' => decoded JSON body or null]
      */
-    public function createConnection(string $licenseId, string $authorizationCode, string $codeVerifier): array
+    public function createConnection(string $projectId, string $authorizationCode, string $codeVerifier): array
     {
         try {
-            $url = $this->appApiUrl . '/api/licenses/' . rawurlencode($licenseId) . '/connections';
+            $url = $this->appApiUrl . '/api/projects/' . rawurlencode($projectId) . '/connections';
 
             $response = HttpFactory::getHttp()->post($url, json_encode(['codeVerifier' => $codeVerifier]), [
                 'Content-Type'  => 'application/json',
@@ -191,7 +191,7 @@ class ApiClient
                 $errorBody = json_decode($response->body, true);
 
                 if (is_array($errorBody) && ($errorBody['TypeName'] ?? '') === 'AppInactiveException') {
-                    $this->log('App is inactive (license expired)', 'warning');
+                    $this->log('App is inactive (project expired)', 'warning');
                     return 'APP_INACTIVE';
                 }
 

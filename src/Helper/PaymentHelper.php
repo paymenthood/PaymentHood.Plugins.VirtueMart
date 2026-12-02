@@ -115,7 +115,7 @@ class PaymentHelper
      * See INTEGRATION_GUIDE.md Section 21 (Logging & Observability Standard).
      *
      * Never pass in an authorization code, a code verifier, a connect state, an API key, a webhook
-     * token or signing secret, or a whole callback address or query string. License and app ids are fine.
+     * token or signing secret, or a whole callback address or query string. Project and app ids are fine.
      */
     public static function log(string $message, string $level = 'info', string $stage = ''): void
     {

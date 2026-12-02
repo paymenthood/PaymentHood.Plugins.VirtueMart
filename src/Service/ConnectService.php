@@ -2,15 +2,15 @@
 /**
  * Paymenthood Connect Service
  *
- * Connects the shop to the Paymenthood license its admin chooses on Paymenthood's console, and
- * disconnects it. A license is one live app and one sandbox app; the shop is connected to exactly one.
+ * Connects the shop to the Paymenthood project its admin chooses on Paymenthood's console, and
+ * disconnects it. A project is one live app and one sandbox app; the shop is connected to exactly one.
  *
  *   start()      An admin pressed Connect. A state and a secret (the code verifier) are made and kept
  *                in the admin's session as the pending connect; the browser goes to the console with
  *                the return address and the secret's hash (the code challenge).
- *   complete()   The console sent the browser back with a license id and a one-minute code. The
+ *   complete()   The console sent the browser back with a project id and a one-minute code. The
  *                pending connect is checked and used up, the code and the secret are traded for the
- *                license's two apps, and the answer is stored whole or not at all.
+ *                project's two apps, and the answer is stored whole or not at all.
  *   disconnect() An admin pressed Disconnect. The stored connection is removed.
  *
  * Paymenthood gives keys only to the party that shows the secret behind the challenge a code was
@@ -122,16 +122,16 @@ class ConnectService
      *   1. the administrator, a logged-in user who may change a plugin's settings;
      *   2. a pending connect of this session, started by this user, not older than 15 minutes;
      *   3. the state of the address equals the pending connect's state;
-     *   4. the license id is a GUID and the authorization code is not empty.
+     *   4. the project id is a GUID and the authorization code is not empty.
      * Then the pending connect is used up, and only after that Paymenthood is called.
      *
      * @param string $state             The paymenthood_state of the address
-     * @param string $licenseId         The licenseId the console added
+     * @param string $projectId         The projectId the console added
      * @param string $authorizationCode The authorizationCode the console added
      * @param bool   $cancelled         Whether the console sent an error instead (the admin pressed Cancel)
      * @return array As start(), with 'redirect' always ''
      */
-    public function complete(string $state, string $licenseId, string $authorizationCode, bool $cancelled): array
+    public function complete(string $state, string $projectId, string $authorizationCode, bool $cancelled): array
     {
         // 1. The administrator, a logged-in user with the right.
         $refusal = $this->refusal(false);
@@ -174,10 +174,10 @@ class ConnectService
                 return self::result('notice', 'Connecting to Paymenthood was cancelled. Nothing was changed.');
             }
 
-            // 4. The license id and the authorization code.
-            if (!self::isGuid($licenseId) || !self::isToken($authorizationCode)) {
+            // 4. The project id and the authorization code.
+            if (!self::isGuid($projectId) || !self::isToken($authorizationCode)) {
                 $this->clearPending();
-                PaymentHelper::log('Connect callback refused: no valid license id or code | user=' . $userId, 'warning', 'connect.callback');
+                PaymentHelper::log('Connect callback refused: no valid project id or code | user=' . $userId, 'warning', 'connect.callback');
                 return self::result('error', 'Paymenthood\'s answer was incomplete. Nothing was changed. Press Connect to try again.');
             }
 
@@ -186,26 +186,26 @@ class ConnectService
             $this->clearPending();
 
             $client = new ApiClient(self::PAYMENT_APP_API_URL, self::PAYMENT_API_URL, '', '', [PaymentHelper::class, 'log']);
-            $answer = $client->createConnection($licenseId, $authorizationCode, $codeVerifier);
+            $answer = $client->createConnection($projectId, $authorizationCode, $codeVerifier);
 
             if ($answer['code'] !== 200) {
                 PaymentHelper::log(
-                    sprintf('Connect refused by Paymenthood - nothing stored | licenseId=%s http=%d', $licenseId, $answer['code']),
+                    sprintf('Connect refused by Paymenthood - nothing stored | projectId=%s http=%d', $projectId, $answer['code']),
                     'warning',
                     'connect.exchange'
                 );
                 return self::result('error', self::exchangeFailureMessage($answer));
             }
 
-            $connection = self::readAnswer($answer['data'], $licenseId);
+            $connection = self::readAnswer($answer['data'], $projectId);
 
             if ($connection === null) {
-                PaymentHelper::log('Connect answer incomplete - nothing stored | licenseId=' . $licenseId, 'error', 'connect.exchange');
+                PaymentHelper::log('Connect answer incomplete - nothing stored | projectId=' . $projectId, 'error', 'connect.exchange');
                 return self::result('error', 'Paymenthood\'s answer was not understood. Nothing was changed. Press Connect to try again.');
             }
 
             // The Bearer token each app's webhooks will carry: a new one at every connect, so none is
-            // carried over from the license that was connected before.
+            // carried over from the project that was connected before.
             $connection['live_webhook_secret']    = bin2hex(random_bytes(32));
             $connection['sandbox_webhook_secret'] = bin2hex(random_bytes(32));
 
@@ -213,17 +213,17 @@ class ConnectService
             $previous = ConnectionStore::load();
 
             if (!ConnectionStore::save($connection)) {
-                PaymentHelper::log('Connection not saved | licenseId=' . $connection['license_id'], 'error', 'connect.save');
+                PaymentHelper::log('Connection not saved | projectId=' . $connection['project_id'], 'error', 'connect.save');
                 return self::result('error', 'The connection could not be saved. Press Connect to try again.');
             }
 
             PaymentHelper::log(
                 sprintf(
-                    'Connected | licenseId=%s liveAppId=%s sandboxAppId=%s previousLicenseId=%s user=%d',
-                    $connection['license_id'],
+                    'Connected | projectId=%s liveAppId=%s sandboxAppId=%s previousProjectId=%s user=%d',
+                    $connection['project_id'],
                     $connection['live_app_id'],
                     $connection['sandbox_app_id'],
-                    $previous['license_id'] ?? '(none)',
+                    $previous['project_id'] ?? '(none)',
                     $userId
                 ),
                 'info',
@@ -231,13 +231,13 @@ class ConnectService
             );
 
             // The admin is told what the connect did to a connection that was there before.
-            $text = 'Connected to license "' . htmlspecialchars(self::licenseLabel($connection), ENT_QUOTES, 'UTF-8') . '".';
+            $text = 'Connected to project "' . htmlspecialchars(self::projectLabel($connection), ENT_QUOTES, 'UTF-8') . '".';
 
-            if ($previous !== [] && strcasecmp($previous['license_id'], $connection['license_id']) === 0) {
-                $text .= ' It was connected to this license before; its keys were replaced with new ones.';
+            if ($previous !== [] && strcasecmp($previous['project_id'], $connection['project_id']) === 0) {
+                $text .= ' It was connected to this project before; its keys were replaced with new ones.';
             } elseif ($previous !== []) {
-                $text .= ' This replaced the connection to license "'
-                    . htmlspecialchars(self::licenseLabel($previous), ENT_QUOTES, 'UTF-8') . '".';
+                $text .= ' This replaced the connection to project "'
+                    . htmlspecialchars(self::projectLabel($previous), ENT_QUOTES, 'UTF-8') . '".';
             }
 
             $messages = [['type' => 'message', 'text' => $text]];
@@ -265,7 +265,7 @@ class ConnectService
                     $messages[] = [
                         'type' => 'warning',
                         'text' => 'The webhook of the ' . $mode . ' app could not be registered, so its payments are confirmed only '
-                            . 'when the buyer returns to the shop. Press "Connect to another license" and choose the same license to try again.',
+                            . 'when the buyer returns to the shop. Press "Connect to another project" and choose the same project to try again.',
                     ];
                 }
             }
@@ -279,7 +279,7 @@ class ConnectService
     }
 
     /**
-     * Disconnect the shop: remove the stored license, both app ids, both API keys and all webhook
+     * Disconnect the shop: remove the stored project, both app ids, both API keys and all webhook
      * secrets. Call it only for an admin's own request: a POST with Joomla's form token, checked here.
      *
      * @return array As start(), with 'redirect' always ''
@@ -305,7 +305,7 @@ class ConnectService
             }
 
             PaymentHelper::log(
-                sprintf('Disconnected | licenseId=%s user=%d', $current['license_id'] ?? '(none)', $userId),
+                sprintf('Disconnected | projectId=%s user=%d', $current['project_id'] ?? '(none)', $userId),
                 'info',
                 'connect.disconnect'
             );
@@ -323,7 +323,7 @@ class ConnectService
      *
      * IMPORTANT: it is the edit VIEW (view=plugin&layout=edit), NOT the controller task
      * (task=plugin.edit). A task answers with a redirect to the view and DROPS every other query
-     * parameter, so the state, the license id and the code the console adds to the return address
+     * parameter, so the state, the project id and the code the console adds to the return address
      * would never arrive. Joomla shows the view only to the admin who has opened this plugin for
      * editing, which is the admin who pressed Connect.
      */
@@ -400,34 +400,34 @@ class ConnectService
         Factory::getApplication()->getSession()->remove(self::SESSION_KEY);
     }
 
-    // ── The answer of POST /api/licenses/{licenseId}/connections ─────────────
+    // ── The answer of POST /api/projects/{projectId}/connections ─────────────
 
     /**
      * The connection an answer holds, in ConnectionStore's keys (without the webhook Bearer tokens),
-     * or null unless the answer is whole: the license that was asked for, and exactly one live app
+     * or null unless the answer is whole: the project that was asked for, and exactly one live app
      * and one sandbox app, each with an app id and an API key.
      */
-    private static function readAnswer($data, string $licenseId): ?array
+    private static function readAnswer($data, string $projectId): ?array
     {
         if (!is_array($data)) {
             return null;
         }
 
-        $answerLicenseId = $data['licenseId'] ?? null;
-        $licenseName     = $data['licenseName'] ?? null;
+        $answerProjectId = $data['projectId'] ?? null;
+        $projectName     = $data['projectName'] ?? null;
         $apps            = $data['apps'] ?? null;
 
-        if (!is_string($answerLicenseId) || !self::isGuid($answerLicenseId) || strcasecmp($answerLicenseId, $licenseId) !== 0) {
+        if (!is_string($answerProjectId) || !self::isGuid($answerProjectId) || strcasecmp($answerProjectId, $projectId) !== 0) {
             return null;
         }
 
-        if (!is_string($licenseName) || !is_array($apps)) {
+        if (!is_string($projectName) || !is_array($apps)) {
             return null;
         }
 
         $connection = [
-            'license_id'   => $answerLicenseId,
-            'license_name' => $licenseName,
+            'project_id'   => $answerProjectId,
+            'project_name' => $projectName,
         ];
 
         // Every app must be whole, no two of one kind, and in the end one of each kind.
@@ -468,11 +468,11 @@ class ConnectService
 
             case 403:
                 return 'Paymenthood refused the connection: the authorization was not made for this shop\'s request, '
-                    . 'or is for another license. Nothing was changed.';
+                    . 'or is for another project. Nothing was changed.';
 
             case 400:
-                if (self::isLicenseClosed($answer['data'])) {
-                    return 'This license is closed. Press Connect and choose another license.';
+                if (self::isProjectClosed($answer['data'])) {
+                    return 'This project is closed. Press Connect and choose another project.';
                 }
                 break;
         }
@@ -480,14 +480,14 @@ class ConnectService
         return 'Paymenthood could not be reached, or it refused the request. Nothing was changed. Press Connect to try again.';
     }
 
-    private static function isLicenseClosed($data): bool
+    private static function isProjectClosed($data): bool
     {
         if (!is_array($data)) {
             return false;
         }
 
         foreach (['typeName', 'TypeName', 'typeFullName', 'TypeFullName'] as $key) {
-            if (is_string($data[$key] ?? null) && str_ends_with($data[$key], 'LicenseClosedException')) {
+            if (is_string($data[$key] ?? null) && str_ends_with($data[$key], 'ProjectClosedException')) {
                 return true;
             }
         }
@@ -530,10 +530,10 @@ class ConnectService
         return strlen($value) <= 8192 && preg_match('/^[\x21-\x7E]+$/D', $value) === 1;
     }
 
-    /** How a stored connection's license is named to the admin: by its name, or by its id when it has none */
-    private static function licenseLabel(array $connection): string
+    /** How a stored connection's project is named to the admin: by its name, or by its id when it has none */
+    private static function projectLabel(array $connection): string
     {
-        return $connection['license_name'] !== '' ? $connection['license_name'] : $connection['license_id'];
+        return $connection['project_name'] !== '' ? $connection['project_name'] : $connection['project_id'];
     }
 
     /** base64url without padding */

@@ -1,7 +1,7 @@
 <?php
 /**
  * Paymenthood Admin Setup Field
- * Renders: connect card (not connected) or the connected license with its gateway status cards.
+ * Renders: connect card (not connected) or the connected project with its gateway status cards.
  * Runs the admin's connect actions: Connect, the return from Paymenthood's console, Disconnect.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
@@ -121,7 +121,7 @@ class SetupbuttonField extends FormField
         } elseif ($task === '' && $isCallback) {
             $result = (new ConnectService())->complete(
                 self::requestString($input->get, ConnectService::STATE_PARAM),
-                self::requestString($input->get, 'licenseId'),
+                self::requestString($input->get, 'projectId'),
                 self::requestString($input->get, 'authorizationCode'),
                 self::requestString($input->get, 'error') !== ''
             );
@@ -255,7 +255,7 @@ HTML;
         <span class="ph-card-disconnected-title">Action required: connect your Paymenthood account</span>
     </div>
     <div class="card-body ph-card-disconnected-body p-3">
-        <p class="mb-3">This plugin is not connected yet. Click the button below to sign in to your Paymenthood account and choose the license this shop belongs to.</p>
+        <p class="mb-3">This plugin is not connected yet. Click the button below to sign in to your Paymenthood account and choose the project this shop belongs to.</p>
         <div class="ph-connect-actions"{$actionAttrs}>
             <button type="button" class="btn btn-primary" data-ph-task="connect">
                 &#128279;&nbsp;Connect to Paymenthood
@@ -266,10 +266,10 @@ HTML;
 HTML;
     }
 
-    // ── Connected card (license, app ids, gateway status cards, actions) ─────
+    // ── Connected card (project, app ids, gateway status cards, actions) ─────
 
     /**
-     * @param array $connection The stored connection (ConnectionStore::load()). Only the license's
+     * @param array $connection The stored connection (ConnectionStore::load()). Only the project's
      *                          name and the three ids are printed; the API keys are used on the
      *                          server alone, to ask each app for its gateway state.
      */
@@ -279,13 +279,13 @@ HTML;
         $logoDarkEsc  = htmlspecialchars($logoDark,  ENT_QUOTES, 'UTF-8');
         $actionAttrs  = $this->actionAttributes();
 
-        $licenseId    = $connection['license_id'];
-        $licenseName  = $connection['license_name'] !== '' ? $connection['license_name'] : $licenseId;
+        $projectId    = $connection['project_id'];
+        $projectName  = $connection['project_name'] !== '' ? $connection['project_name'] : $projectId;
         $sandboxAppId = $connection['sandbox_app_id'];
         $liveAppId    = $connection['live_app_id'];
 
-        $licenseNameEsc  = htmlspecialchars($licenseName,  ENT_QUOTES, 'UTF-8');
-        $licenseIdEsc    = htmlspecialchars($licenseId,    ENT_QUOTES, 'UTF-8');
+        $projectNameEsc  = htmlspecialchars($projectName,  ENT_QUOTES, 'UTF-8');
+        $projectIdEsc    = htmlspecialchars($projectId,    ENT_QUOTES, 'UTF-8');
         $liveAppIdEsc    = htmlspecialchars($liveAppId,    ENT_QUOTES, 'UTF-8');
         $sandboxAppIdEsc = htmlspecialchars($sandboxAppId, ENT_QUOTES, 'UTF-8');
 
@@ -308,12 +308,12 @@ HTML;
             <img src="{$logoLightEsc}" class="ph-logo ph-logo--on-light" alt="Paymenthood" loading="eager" decoding="async">
             <img src="{$logoDarkEsc}"  class="ph-logo ph-logo--on-dark"  alt="" aria-hidden="true" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-connected-title">Connected to license <strong>{$licenseNameEsc}</strong></span>
+        <span class="ph-card-connected-title">Connected to project <strong>{$projectNameEsc}</strong></span>
     </div>
     <div class="card-body p-3">
         <dl class="ph-connection-details">
-            <dt>License ID</dt>
-            <dd>{$licenseIdEsc}</dd>
+            <dt>Project ID</dt>
+            <dd>{$projectIdEsc}</dd>
             <dt>Live app ID</dt>
             <dd>{$liveAppIdEsc}</dd>
             <dt>Sandbox app ID</dt>
@@ -324,7 +324,7 @@ HTML;
             {$liveCard}
         </div>
         <div class="ph-connect-actions"{$actionAttrs}>
-            <button type="button" class="btn btn-outline-primary" data-ph-task="connect">Connect to another license</button>
+            <button type="button" class="btn btn-outline-primary" data-ph-task="connect">Connect to another project</button>
             <button type="button" class="btn btn-outline-danger" data-ph-task="disconnect" data-ph-confirm="{$disconnectConfirm}">Disconnect</button>
         </div>
     </div>

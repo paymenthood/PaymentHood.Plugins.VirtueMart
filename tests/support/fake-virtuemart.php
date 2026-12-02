@@ -88,7 +88,7 @@ namespace PaymenthoodChecks {
         public static bool $cartEmptied = false;
         public static bool $cartSaved = false;
 
-        /** A shop connected to a license, in sandbox mode, with no order yet. */
+        /** A shop connected to a project, in sandbox mode, with no order yet. */
         public static function reset(): void
         {
             self::$siteSecret = self::SITE_SECRET;
@@ -140,8 +140,8 @@ namespace PaymenthoodChecks {
         public static function connection(bool $signed = true): array
         {
             return [
-                'license_id'                     => '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6',
-                'license_name'                   => 'Check shop',
+                'project_id'                     => '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6',
+                'project_name'                   => 'Check shop',
                 'live_app_id'                    => self::LIVE_APP,
                 'live_token'                     => self::LIVE_KEY,
                 'live_webhook_secret'            => self::LIVE_WEBHOOK_TOKEN,

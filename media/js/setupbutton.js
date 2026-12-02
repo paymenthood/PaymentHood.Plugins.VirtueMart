@@ -5,7 +5,7 @@
 
 document.addEventListener('DOMContentLoaded', function () {
 
-    // Connect / Connect to another license / Disconnect.
+    // Connect / Connect to another project / Disconnect.
     // Each is a request of its own, posted apart from the settings form the buttons sit in: a form
     // cannot hold another form, and the settings form's Save must not carry an action. The request
     // holds the action's name and Joomla's form token, nothing else; the server checks the token and

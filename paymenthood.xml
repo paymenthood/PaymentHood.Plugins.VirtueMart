@@ -34,7 +34,7 @@
         System -> Plugins -> Paymenthood. Per-method order-status mapping
         lives in <vmconfig>.
 
-        The connection itself (license, app ids, API keys, webhook secrets)
+        The connection itself (project, app ids, API keys, webhook secrets)
         is NOT a field of this form, and must never become one: every field
         here is printed into the admin page and posted back on Save. It is
         kept in the custom_data column of the plugin's row in #__extensions,
@@ -59,7 +59,7 @@
                 <option value="0">PLG_VMPAYMENT_PAYMENTHOOD_LIVE</option>
             </field>
 
-            <!-- Connect card / connected license, gateway status cards, Disconnect -->
+            <!-- Connect card / connected project, gateway status cards, Disconnect -->
             <field name="setup_button" type="Setupbutton" default=""
                    label="PLG_VMPAYMENT_PAYMENTHOOD_SETUP"
                    description="PLG_VMPAYMENT_PAYMENTHOOD_SETUP_DESC" />

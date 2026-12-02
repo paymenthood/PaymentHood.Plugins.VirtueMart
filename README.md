@@ -18,7 +18,7 @@ Paymenthood dashboard, and you switch providers without changing your store.
 
 - Hosted-page checkout — PCI-friendly redirect flow.
 - Multi-provider checkout — offer every provider you connect, in one place.
-- One-click connect to a Paymenthood license — no manual API keys.
+- One-click connect to a Paymenthood project — no manual API keys.
 - Sandbox + Live credentials stored side by side; switch with one toggle.
 - Server-to-server webhook, checked by its `Bearer` token and its Standard Webhooks signature.
 - Return and cancel pages that act on an order only for its buyer.
@@ -32,7 +32,7 @@ Paymenthood dashboard, and you switch providers without changing your store.
 
 1. Install the plugin zip via **System → Install → Extensions** in Joomla.
 2. Enable it at **System → Plugins → "VM Payment - Paymenthood"** (group `vmpayment`).
-3. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**, sign in to the Paymenthood console and choose the license this shop belongs to — sandbox and live credentials (and the webhook secrets) are stored automatically. See [Connecting the shop](#connecting-the-shop).
+3. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**, sign in to the Paymenthood console and choose the project this shop belongs to — sandbox and live credentials (and the webhook secrets) are stored automatically. See [Connecting the shop](#connecting-the-shop).
 4. In **VirtueMart → Shop → Payment Methods**, create a payment method that uses Paymenthood and, optionally, map order states and the accepted currency.
 
 📖 Full step-by-step guide:
@@ -40,21 +40,21 @@ Paymenthood dashboard, and you switch providers without changing your store.
 
 ## Connecting the shop
 
-A Paymenthood **license** is one live app and one sandbox app. A shop is connected to exactly
-one license: the one you choose on the Paymenthood console.
+A Paymenthood **project** is one live app and one sandbox app. A shop is connected to exactly
+one project: the one you choose on the Paymenthood console.
 
 1. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**.
 2. On the Paymenthood console, sign in, check that the shop's address is yours, choose one of
-   your licenses (or create your first one) and confirm.
-3. The browser returns to the plugin settings, which now show **Connected to license** and the
-   license's name, with the license ID, the live app ID and the sandbox app ID, and a card for
+   your projects (or create your first one) and confirm.
+3. The browser returns to the plugin settings, which now show **Connected to project** and the
+   project's name, with the project ID, the live app ID and the sandbox app ID, and a card for
    each app that opens its gateways on the console.
 
 Once connected, the settings also offer:
 
-- **Connect to another license** — runs the same steps again and replaces the connection.
-  Choose the same license to get fresh keys for it.
-- **Disconnect** — removes the stored license, app IDs, keys and webhook secrets. The shop
+- **Connect to another project** — runs the same steps again and replaces the connection.
+  Choose the same project to get fresh keys for it.
+- **Disconnect** — removes the stored project, app IDs, keys and webhook secrets. The shop
   takes no Paymenthood payments until it is connected again.
 
 Good to know:
@@ -70,12 +70,12 @@ Good to know:
   as they are.
 - A shop that was connected with an earlier version of the plugin stays connected after the
   update. Earlier versions kept the keys among the form's settings; the plugin moves them to
-  their new place the first time it runs. Such a connection has no license name yet, so the
-  settings show the license ID in its place until the shop is connected again.
+  their new place the first time it runs. Such a connection has no project name yet, so the
+  settings show the project ID in its place until the shop is connected again.
 
 ## Configuration
 
-- **Global** (*System → Plugins → Paymenthood*) — the license connection, sandbox/live toggle, supported-providers grid, and the log-file path.
+- **Global** (*System → Plugins → Paymenthood*) — the project connection, sandbox/live toggle, supported-providers grid, and the log-file path.
 - **Per method** (*VirtueMart → Shop → Payment Methods*) — accepted currency and the VirtueMart order states mapped to success / pending / failed / refunded / cancelled.
 
 ## Webhook
@@ -98,7 +98,7 @@ falls back to a status re-check on the buyer's return page.
   left alone: no answer, no status code, no log line.
 - A shop connected by an earlier version has no signing secret: its webhooks are checked by
   their token alone, and the log says so for each. Connect again (**Connect to another
-  license**, then the same license) to fetch the secret.
+  project**, then the same project) to fetch the secret.
 - A signing secret rotated at the Paymenthood console fails every webhook until the shop is
   connected again the same way.
 - Keep the server's clock right: a webhook signed more than 5 minutes off is refused.

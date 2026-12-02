@@ -2,7 +2,7 @@
 /**
  * Paymenthood Connection Store
  *
- * Where the shop's connection to a Paymenthood license is kept: the license, and for its live app and
+ * Where the shop's connection to a Paymenthood project is kept: the project, and for its live app and
  * its sandbox app the app id, the API key and the webhook secrets. It is one JSON value in the plugin's
  * own row of #__extensions, in the custom_data column, written whole or not at all.
  *
@@ -35,8 +35,8 @@ class ConnectionStore
      *                            checks on each webhook (Helper\WebhookSignature)
      */
     const KEYS = [
-        'license_id',
-        'license_name',
+        'project_id',
+        'project_name',
         'live_app_id',
         'live_token',
         'live_webhook_secret',
@@ -49,7 +49,7 @@ class ConnectionStore
 
     /** The values no connection is without. A stored value that lacks one of them is no connection. */
     const REQUIRED_KEYS = [
-        'license_id',
+        'project_id',
         'live_app_id',
         'live_token',
         'sandbox_app_id',
@@ -62,7 +62,7 @@ class ConnectionStore
      * the params; nothing else reads them.
      */
     const LEGACY_PARAMS = [
-        'license_id',
+        'project_id',
         'sandbox_app_id',
         'sandbox_token',
         'sandbox_webhook_secret',
@@ -119,7 +119,7 @@ class ConnectionStore
     }
 
     /**
-     * Remove the stored connection: the license, both app ids, both API keys and all webhook secrets.
+     * Remove the stored connection: the project, both app ids, both API keys and all webhook secrets.
      */
     public static function clear(): bool
     {
@@ -156,8 +156,8 @@ class ConnectionStore
      *
      * A whole old connection, while nothing is stored in the new place yet, is carried over: all of
      * it at once into custom_data, and the old fields are removed only after custom_data was read
-     * back with it. Its license name was never stored, so it stays empty and the settings show the
-     * license id in its place; the signing secrets were never given, so they stay empty too. The
+     * back with it. Its project name was never stored, so it stays empty and the settings show the
+     * project id in its place; the signing secrets were never given, so they stay empty too. The
      * webhook Bearer tokens are the ones the apps already send, so nothing has to be registered again.
      * Should the write be refused, the old fields stay for the next request and the shop goes on
      * with them: an update never takes a connected shop offline.
@@ -185,8 +185,8 @@ class ConnectionStore
                 $carried    = true;
                 PaymentHelper::log(
                     sprintf(
-                        'Connection of an older version carried over | licenseId=%s liveAppId=%s sandboxAppId=%s',
-                        $whole['license_id'],
+                        'Connection of an older version carried over | projectId=%s liveAppId=%s sandboxAppId=%s',
+                        $whole['project_id'],
                         $whole['live_app_id'],
                         $whole['sandbox_app_id']
                     ),
@@ -200,7 +200,7 @@ class ConnectionStore
 
                 if ($connection === []) {
                     PaymentHelper::log(
-                        'Connection of an older version could not be carried over - it stays in the params for the next request | licenseId=' . $whole['license_id'],
+                        'Connection of an older version could not be carried over - it stays in the params for the next request | projectId=' . $whole['project_id'],
                         'error',
                         'connection.carryover'
                     );
@@ -235,7 +235,7 @@ class ConnectionStore
 
     /**
      * The connection that old fields make, in this store's keys, or [] unless all seven are there:
-     * the license id, both app ids, both API keys and both webhook Bearer tokens.
+     * the project id, both app ids, both API keys and both webhook Bearer tokens.
      */
     private static function wholeLegacyConnection(array $legacy): array
     {
@@ -246,8 +246,8 @@ class ConnectionStore
         }
 
         return [
-            'license_id'                     => $legacy['license_id'],
-            'license_name'                   => '',
+            'project_id'                     => $legacy['project_id'],
+            'project_name'                   => '',
             'live_app_id'                    => $legacy['live_app_id'],
             'live_token'                     => $legacy['live_token'],
             'live_webhook_secret'            => $legacy['live_webhook_secret'],
