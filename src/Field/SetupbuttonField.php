@@ -27,7 +27,7 @@ class SetupbuttonField extends FormField
     protected $type = 'Setupbutton';
 
     const PANEL_URL           = 'https://console.paymenthood.com';
-    const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
+    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
 
     /** POST field that names the admin's action: 'connect' or 'disconnect' */
     const TASK_PARAM = 'paymenthood_task';

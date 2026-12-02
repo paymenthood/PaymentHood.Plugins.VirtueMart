@@ -17,7 +17,7 @@ class ProvidersoverviewField extends FormField
 {
     protected $type = 'Providersoverview';
 
-    const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
+    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
 
     // NOTE: getLabel() is intentionally NOT overridden — the field renders its
     // manifest label ("Supported Gateways") in the standard Joomla control-label

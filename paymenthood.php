@@ -49,8 +49,8 @@ use PaymentHood\Plugin\Payment\Paymenthood\Helper\WebhookSignature;
 class plgVmPaymentPaymenthood extends vmPSPlugin
 {
     const PANEL_URL           = 'https://console.paymenthood.com';
-    const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
-    const PAYMENT_API_URL     = 'https://api.paymenthood.com';
+    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
+    const PAYMENT_API_URL     = 'https://merchant-api.paymenthood.com';
 
     /** @var array|null Cached active credentials (from global #__extensions params) */
     private $activeCredentials = null;

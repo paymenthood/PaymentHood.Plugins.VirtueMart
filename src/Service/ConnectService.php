@@ -35,8 +35,8 @@ use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 class ConnectService
 {
     const PANEL_URL           = 'https://console.paymenthood.com';
-    const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
-    const PAYMENT_API_URL     = 'https://api.paymenthood.com';
+    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
+    const PAYMENT_API_URL     = 'https://merchant-api.paymenthood.com';
 
     /** Query parameter of the return address that carries the pending connect's state */
     const STATE_PARAM = 'paymenthood_state';
