@@ -41,6 +41,7 @@ use Joomla\CMS\Factory;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\AdminTheme;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
@@ -1080,14 +1081,15 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $consoleEsc = htmlspecialchars($consoleUrl, ENT_QUOTES, 'UTF-8');
 
         // The light artwork, unless the admin itself is dark: the card is the admin's, dark only where Joomla 5.1
-        // and later say so on <html> (data-bs-theme), as Joomla 4 has no dark admin. The system's dark mode
-        // alone put the light artwork on a light card there.
+        // and later say so on <html> (data-bs-theme), and Joomla 5.0 through AdminTheme's script (data-ph-dark);
+        // Joomla 4 has no dark admin. The system's dark mode alone put the light artwork on a light card there.
+        AdminTheme::register();
         $doc = Factory::getDocument();
         $doc->addStyleDeclaration(
             '.ph-od-logo{height:52px;width:auto;max-width:230px;object-fit:contain;vertical-align:middle}'
             . '.ph-od-logo--dk{display:none}'
-            . '[data-bs-theme="dark"] .ph-od-logo--lt,.joomla-color-scheme-dark .ph-od-logo--lt{display:none}'
-            . '[data-bs-theme="dark"] .ph-od-logo--dk,.joomla-color-scheme-dark .ph-od-logo--dk{display:inline-block}'
+            . '[data-bs-theme="dark"] .ph-od-logo--lt,[data-ph-dark] .ph-od-logo--lt{display:none}'
+            . '[data-bs-theme="dark"] .ph-od-logo--dk,[data-ph-dark] .ph-od-logo--dk{display:inline-block}'
         );
 
         return '<div id="ph-od-card" '

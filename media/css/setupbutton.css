@@ -35,18 +35,14 @@
 .ph-logo--on-light { display: block; }
 
 /* OS-level dark preference */
-@media (prefers-color-scheme: dark) {
-    .ph-logo--on-light { display: none !important; }
-    .ph-logo--on-dark  { display: block !important; }
-}
 
 /* Bootstrap 5 data attribute */
 [data-bs-theme="dark"] .ph-logo--on-light { display: none !important; }
 [data-bs-theme="dark"] .ph-logo--on-dark  { display: block !important; }
 
 /* Joomla Atum */
-.joomla-color-scheme-dark .ph-logo--on-light { display: none !important; }
-.joomla-color-scheme-dark .ph-logo--on-dark  { display: block !important; }
+[data-ph-dark] .ph-logo--on-light { display: none !important; }
+[data-ph-dark] .ph-logo--on-dark  { display: block !important; }
 
 /* ============================================================
    Disconnected (not yet connected) card
@@ -173,7 +169,7 @@
 .ph-card-disconnected.ph-is-loading .ph-logo { opacity: 0; }
 
 [data-bs-theme="dark"] .ph-card-disconnected.ph-is-loading .ph-logo-wrap,
-.joomla-color-scheme-dark .ph-card-disconnected.ph-is-loading .ph-logo-wrap {
+[data-ph-dark] .ph-card-disconnected.ph-is-loading .ph-logo-wrap {
     background:
         linear-gradient(#334155 0 0) 0 0 / 100% 100% no-repeat,
         linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.12) 50%, rgba(255,255,255,0)) 0 0 / 200% 100% no-repeat;
@@ -182,44 +178,30 @@
 /* ============================================================
    Dark-mode overrides — connected card
    ============================================================ */
-@media (prefers-color-scheme: dark) {
-    .ph-card-disconnected-header {
-        background: linear-gradient(180deg, #1e293b 0%, #111827 100%);
-        border-bottom-color: #334155;
-    }
-    .ph-card-disconnected-title { color: #e5e7eb; }
-    .ph-card-disconnected-body  { background: #0f172a; }
-    .ph-card-connected          { border-color: #1d4ed8; }
-    .ph-card-connected-header   {
-        background: linear-gradient(180deg, #172554 0%, #1e3a8a 100%);
-        border-bottom-color: #2563eb;
-    }
-    .ph-card-connected-title    { color: #dbeafe; }
-}
 
 [data-bs-theme="dark"] .ph-card-disconnected-header,
-.joomla-color-scheme-dark .ph-card-disconnected-header {
+[data-ph-dark] .ph-card-disconnected-header {
     background: linear-gradient(180deg, #1e293b 0%, #111827 100%);
     border-bottom-color: #334155;
 }
 
 [data-bs-theme="dark"] .ph-card-disconnected-title,
-.joomla-color-scheme-dark .ph-card-disconnected-title { color: #e5e7eb; }
+[data-ph-dark] .ph-card-disconnected-title { color: #e5e7eb; }
 
 [data-bs-theme="dark"] .ph-card-disconnected-body,
-.joomla-color-scheme-dark .ph-card-disconnected-body  { background: #0f172a; }
+[data-ph-dark] .ph-card-disconnected-body  { background: #0f172a; }
 
 [data-bs-theme="dark"] .ph-card-connected,
-.joomla-color-scheme-dark .ph-card-connected          { border-color: #1d4ed8; }
+[data-ph-dark] .ph-card-connected          { border-color: #1d4ed8; }
 
 [data-bs-theme="dark"] .ph-card-connected-header,
-.joomla-color-scheme-dark .ph-card-connected-header   {
+[data-ph-dark] .ph-card-connected-header   {
     background: linear-gradient(180deg, #172554 0%, #1e3a8a 100%);
     border-bottom-color: #2563eb;
 }
 
 [data-bs-theme="dark"] .ph-card-connected-title,
-.joomla-color-scheme-dark .ph-card-connected-title    { color: #dbeafe; }
+[data-ph-dark] .ph-card-connected-title    { color: #dbeafe; }
 
 /* ============================================================
    Responsive

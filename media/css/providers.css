@@ -189,7 +189,7 @@
 
 /* Dark-mode skeleton variants */
 [data-bs-theme="dark"] .ph-gateway-card.ph-is-loading::before,
-.joomla-color-scheme-dark .ph-gateway-card.ph-is-loading::before {
+[data-ph-dark] .ph-gateway-card.ph-is-loading::before {
     background:
         linear-gradient(#334155 0 0) 0 0       / 42px 42px   no-repeat,
         linear-gradient(#334155 0 0) 58px 4px  / 94px 14px   no-repeat,
@@ -199,63 +199,62 @@
         linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.12) 50%, rgba(255,255,255,0)) 0 0 / 200% 100% no-repeat;
 }
 [data-bs-theme="dark"] .ph-provider-item.ph-is-loading,
-.joomla-color-scheme-dark .ph-provider-item.ph-is-loading { background: #334155; }
+[data-ph-dark] .ph-provider-item.ph-is-loading { background: #334155; }
 
 /* ============================================================
    Dark mode — gateway cards
    ============================================================ */
 [data-bs-theme="dark"] .ph-gateway-card,
-.joomla-color-scheme-dark .ph-gateway-card {
+[data-ph-dark] .ph-gateway-card {
     border-color: rgba(148, 163, 184, 0.2);
     background: linear-gradient(180deg, #111827 0%, #0f172a 100%);
     box-shadow: 0 18px 38px rgba(0, 0, 0, 0.34);
 }
 
 [data-bs-theme="dark"] .ph-gateway-card--sandbox,
-.joomla-color-scheme-dark .ph-gateway-card--sandbox {
+[data-ph-dark] .ph-gateway-card--sandbox {
     border-color: rgba(245, 158, 11, 0.34);
     background: linear-gradient(180deg, #1f2937 0%, #1b2432 100%);
 }
 
 [data-bs-theme="dark"] .ph-gateway-card--live,
-.joomla-color-scheme-dark .ph-gateway-card--live {
+[data-ph-dark] .ph-gateway-card--live {
     border-color: rgba(34, 197, 94, 0.3);
     background: linear-gradient(180deg, #10231a 0%, #0f172a 100%);
 }
 
 [data-bs-theme="dark"] .ph-gateway-card__title,
-.joomla-color-scheme-dark .ph-gateway-card__title { color: #f8fafc; }
+[data-ph-dark] .ph-gateway-card__title { color: #f8fafc; }
 
 [data-bs-theme="dark"] .ph-gateway-card__subtitle,
 [data-bs-theme="dark"] .ph-gateway-card__status,
-.joomla-color-scheme-dark .ph-gateway-card__subtitle,
-.joomla-color-scheme-dark .ph-gateway-card__status { color: #cbd5e1; }
+[data-ph-dark] .ph-gateway-card__subtitle,
+[data-ph-dark] .ph-gateway-card__status { color: #cbd5e1; }
 
 [data-bs-theme="dark"] .ph-gateway-card__status,
-.joomla-color-scheme-dark .ph-gateway-card__status {
+[data-ph-dark] .ph-gateway-card__status {
     background: rgba(15, 23, 42, 0.72);
     border-color: rgba(148, 163, 184, 0.16);
 }
 
 [data-bs-theme="dark"] .ph-gateway-card--sandbox .ph-gateway-card__icon,
-.joomla-color-scheme-dark .ph-gateway-card--sandbox .ph-gateway-card__icon {
+[data-ph-dark] .ph-gateway-card--sandbox .ph-gateway-card__icon {
     background: linear-gradient(180deg, rgba(245,158,11,0.3) 0%, rgba(180,83,9,0.6) 100%);
     color: #fde68a;
 }
 
 [data-bs-theme="dark"] .ph-gateway-card--live .ph-gateway-card__icon,
-.joomla-color-scheme-dark .ph-gateway-card--live .ph-gateway-card__icon {
+[data-ph-dark] .ph-gateway-card--live .ph-gateway-card__icon {
     background: linear-gradient(180deg, rgba(22,163,74,0.32) 0%, rgba(21,128,61,0.62) 100%);
     color: #bbf7d0;
 }
 
 /* Dark mode — providers card */
 [data-bs-theme="dark"] .ph-providers-card,
-.joomla-color-scheme-dark .ph-providers-card {
+[data-ph-dark] .ph-providers-card {
     background: #1e293b;
     border-color: rgba(148, 163, 184, 0.2);
 }
-
 
 /* ============================================================
    Responsive

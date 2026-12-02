@@ -17,6 +17,7 @@ use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\AdminTheme;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
@@ -174,6 +175,7 @@ class SetupbuttonField extends FormField
         $doc->addStyleSheet(AssetVersion::url('media/plg_vmpayment_paymenthood/css/setupbutton.css'));
         $doc->addStyleSheet(AssetVersion::url('media/plg_vmpayment_paymenthood/css/providers.css'));
         $doc->addScript(AssetVersion::url('media/plg_vmpayment_paymenthood/js/setupbutton.js'));
+        AdminTheme::register();
     }
 
     // ── Localhost / private-network warning ──────────────────────────────────

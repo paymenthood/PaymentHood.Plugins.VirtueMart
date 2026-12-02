@@ -134,9 +134,12 @@ The plugin's own checks run with plain PHP, with no Joomla:
 php tests/webhook-order-check.php
 php tests/asset-version-check.php
 php tests/manifest-check.php
+php tests/admin-theme-check.php
 ```
 
 Every stylesheet, script and image the plugin serves gets its address from `AssetVersion::url()`, which adds the file's version (`?v=`, its time, which an install or an update writes anew), so a shop's caches and its visitors' browsers take the new files with the update. `tests/asset-version-check.php` fails when an address is written by hand.
+
+The admin cards (the connection, the providers and the order's PaymentHood card) are dark exactly where the Joomla admin is: under `[data-bs-theme="dark"]`, which Joomla 5.1 and later put on `<html>`, and under `[data-ph-dark]`, which `AdminTheme`'s script puts there on Joomla 5.0, whose dark admin follows the system and says nothing on the page. Joomla 4 has no dark admin. `tests/admin-theme-check.php` fails when a card follows the system's dark mode itself, misses Joomla 5.0, or loads the styles without the script.
 
 ## Releasing
 
