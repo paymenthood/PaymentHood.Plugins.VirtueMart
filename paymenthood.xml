@@ -78,9 +78,7 @@
     </config>
 
     <updateservers>
-        <server type="extension" priority="2" name="Paymenthood Updates">
-            https://extensions.paymenthood.com/updates/plg_vmpayment_paymenthood.xml
-        </server>
+        <server type="extension" priority="1" name="PaymentHood">https://www.paymenthood.com/updates/joomla/plg_vmpayment_paymenthood.xml</server>
     </updateservers>
 
     <!--
