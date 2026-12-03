@@ -395,6 +395,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         }
 
         $tiles = '';
+        $drawn = [];
         foreach ($methods as $group) {
             if (!is_array($group)) {
                 continue;
@@ -419,8 +420,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                     $iconUrl = (string) ($provider['iconUri1'] ?? $provider['iconUri2'] ?? '');
                     $name    = (string) ($provider['provider'] ?? '');
 
-                    // A provider none of whose gateways takes the order's currency is not shown.
-                    if (!isset($providers[strtolower($name)])) {
+                    // A provider none of whose gateways takes the order's currency is not shown, nor one shown already.
+                    if (!isset($providers[strtolower($name)]) || isset($drawn[strtolower($name)])) {
                         continue;
                     }
 
@@ -434,8 +435,22 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                     $nameEsc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
                     $tiles .= '<img src="' . $urlEsc . '" alt="' . $nameEsc . '" title="' . $nameEsc . '" '
                         . 'class="ph-pm-ico" loading="lazy" decoding="async">';
+                    $drawn[strtolower($name)] = true;
                 }
             }
+        }
+
+        // A gateway the console's list shows no icon for (the sandbox's Test provider, a type with no logo) is named, as
+        // J2Commerce's and Phoca Cart's cards name it.
+        foreach ($gateways as $gateway) {
+            $name = is_string($gateway['providerType'] ?? null) ? $gateway['providerType'] : '';
+            if ($name === '' || isset($drawn[strtolower($name)])) {
+                continue;
+            }
+
+            $drawn[strtolower($name)] = true;
+            $nameEsc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+            $tiles  .= '<span class="ph-pm-cc ph-pm-name" title="' . $nameEsc . '">' . $nameEsc . '</span>';
         }
 
         if ($tiles === '') {
@@ -489,6 +504,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             . '.ph-pm-icons img.ph-pm-ico{width:auto;max-width:96px;padding:6px 9px;object-fit:contain}'
             . '.ph-pm-icons .ph-pm-cc{padding:0 10px;color:#1e293b}'
             . '.ph-pm-icons .ph-pm-cc svg{height:22px;width:auto}'
+            . '.ph-pm-icons .ph-pm-name{font-size:12px;font-weight:600;line-height:1}'
             // Mobile: same idea, scaled down (30px tile − 10px padding = 20px logo height).
             . '@media (max-width:480px){'
             . '.ph-pm-icons{gap:6px}'

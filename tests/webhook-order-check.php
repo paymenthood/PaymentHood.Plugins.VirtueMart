@@ -1821,6 +1821,10 @@ $html = listedWith([$gateway('PayPal', null)]);
 check('PayPal\'s alone where its gateway alone takes it, and no card', strpos($html, 'alt="PayPal"') !== false && strpos($html, 'alt="Stripe"') === false
     && strpos($html, 'class="ph-pm-cc"') === false);
 
+$html = listedWith([$gateway('Test', null), $gateway('Stripe', 'CreditCard'), $gateway('Stripe', 'CreditCard')]);
+check('a gateway the console shows no icon for is named (the sandbox\'s Test provider), and a provider is drawn once',
+    strpos($html, '<span class="ph-pm-cc ph-pm-name" title="Test">Test</span>') !== false && substr_count($html, 'alt="Stripe"') === 1);
+
 // ---------------------------------------------------------------------------------------------------------------------
 section('Tokens of version 1 anywhere count as no connection');
 
