@@ -300,6 +300,8 @@ Joomla learns of the release from the update server the manifest names, <https:/
 
 ### 2.2.0 (2026-12-02)
 
+- The connect names the store's currency, so a new project's sandbox app gets a Test gateway in it and takes a sandbox payment at once. The setup cards say "No gateway takes EUR" where none takes the shop's currency.
+- The checkout option names a gateway with no icon (the sandbox's Test provider), and the localhost warning says the checkout does not offer PaymentHood there, with a link to set up a tunnel.
 - The plugin calls Paymenthood's merchant API version 2 alone: a payment and its checkout session
   in place of the hosted page, the app's state from `GET /v2/apps/{appId}`. Every call waits 10
   seconds at most to connect and 30 seconds in all.
