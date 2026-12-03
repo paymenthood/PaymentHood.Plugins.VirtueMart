@@ -177,6 +177,7 @@ class SetupbuttonField extends FormField
 
         $title = self::text('PLG_VMPAYMENT_PAYMENTHOOD_LOCALHOST_TITLE');
         $text  = self::text('PLG_VMPAYMENT_PAYMENTHOOD_LOCALHOST_TEXT');
+        $link  = self::text('PLG_VMPAYMENT_PAYMENTHOOD_LOCALHOST_LINK');
 
         // Self-contained (inline style + sized SVG) so the light-yellow design and
         // small icon render correctly even if the external CSS is cached or stale.
@@ -204,6 +205,7 @@ class SetupbuttonField extends FormField
     <div>
         <p id="ph-localhost-warn-title">{$title}</p>
         <p>{$text}</p>
+        <a href="https://www.paymenthood.com/docs/test-your-checkout/#local-store" target="_blank" rel="noopener noreferrer">{$link}</a>
     </div>
 </div>
 HTML;
