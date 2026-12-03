@@ -417,8 +417,15 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                     if (!is_array($provider)) {
                         continue;
                     }
-                    $iconUrl = (string) ($provider['iconUri1'] ?? $provider['iconUri2'] ?? '');
                     $name    = (string) ($provider['provider'] ?? '');
+                    // the coloured icon, else the light one where the coloured is missing, empty or refused below
+                    $iconUrl = '';
+                    foreach ([$provider['iconUri1'] ?? null, $provider['iconUri2'] ?? null] as $candidate) {
+                        if (is_string($candidate) && (strpos($candidate, 'https://') === 0 || strpos($candidate, 'data:image/') === 0)) {
+                            $iconUrl = $candidate;
+                            break;
+                        }
+                    }
 
                     // A provider none of whose gateways takes the order's currency is not shown, nor one shown already.
                     if (!isset($providers[strtolower($name)]) || isset($drawn[strtolower($name)])) {
