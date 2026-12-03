@@ -11,7 +11,7 @@ Paymenthood dashboard, and you switch providers without changing your store.
 | PHP | 8.0+ |
 | Plugin | `plg_vmpayment_paymenthood` (group `vmpayment`) |
 | Namespace | `PaymentHood\Plugin\Payment\Paymenthood` |
-| Version | 2.2.0 |
+| Version | 2.2.1 |
 | License | GNU General Public License v3 or later |
 
 ## Features
@@ -160,13 +160,14 @@ A payment's state sets its order's status, as the order's own payment method map
 
 | The payment (version 2) | The order |
 | --- | --- |
-| `captured` and `readyForFulfillment` | success (Confirmed), for an order still waiting for its payment, where the `capturedAmount` covers what the order is owed now in its currency; with none, or one short or in another currency, nothing |
-| `captured` and refunded in full (the `refundedAmount` weighed against the `capturedAmount`, both in the order's currency) | refunded |
-| `captured` with a lost `dispute` | failed |
-| `captured` with an open `dispute`, or a part refunded | a note in the order's history, once for each dispute and for each amount refunded; the status as it is |
+| `captured` and `readyForFulfillment` | success (Confirmed), for an order still waiting for its payment, where the `capturedAmount` covers what the order is owed now in its currency; with none, or one short or in another currency, nothing; and once: an order the plugin confirmed for the payment is never confirmed again, one set back to pending by hand too |
+| `captured` and refunded in full (the `refundedAmount` weighed against the `capturedAmount`, both in the order's currency) | refunded, for an order paid (one set back to pending or cancelled by hand since too); cancelled, for an order never paid that still waits for its payment (the payment did not go through: never the success or refunded status, nor their mails); its comment names what was captured and refunded. Any other order stays as it is, the refund noted once |
+| `captured` with a lost `dispute` | failed, for an order paid (one set back to pending by hand too); cancelled, for one never paid that still waits for its payment; its comment names what was captured and the dispute's reason. An order refunded, failed or cancelled already (a paid one cancelled by hand too), or another never paid, stays as it is, the lost dispute noted once |
+| `captured` with an open `dispute`, or a part refunded | a note in the order's history naming what was captured, the amount refunded, and the dispute's reason where Paymenthood gives one, once for each dispute (and its reason) and for each amount refunded (a part refunded or a review hold beside an open dispute too); the status as it is, so an order still waiting for its payment stays pending for you to settle |
+| `captured` and held for review, with a refund on its way or an outcome a person checks, or refunded in another currency than the order's | a note in the order's history naming what was captured and why the payment is held, once while it is held for that reason with that capture (a dispute beside it does not end the hold; an authorized payment held for review that is captured is noted again); the status as it is |
 | `failed`, `expired` | failed, for an order still waiting for its payment |
 | `canceled` | cancelled, for an order still waiting for its payment |
-| `created`, `pending`, `authorized`; `captured` and held for review, with a refund on its way or an outcome a person checks, or refunded in another currency than the order's | nothing changes yet |
+| `created`, `pending`, `authorized` | nothing changes yet; an `authorized` payment held for review is a note in the order's history, once, naming what was authorized |
 | a `status` this version does not know, or none | nothing |
 
 Money counts only in version 2's form: a decimal string of digits with at most two decimals (no
@@ -181,10 +182,14 @@ state decided on each read it took (paid only where the capture covers the order
 read's `revision`: a read older than it is never applied, so a stale capture never confirms an
 order whose refund or failure came later, and once one was applied, a read without a revision
 changes nothing. A confirmed, shipped or completed order is never set back to pending or
-confirmed. A note is marked written on the order's row only once VirtueMart's history holds it,
-read back by its comment. The order's comment names the gateway, its transaction ID and the
-payment's ID; the plugin's table keeps the payment's ID, its app, the gateway's transaction ID,
-the state decided and its revision, the notes written, and the payment (with no buyer's proof in
+confirmed. Whether an order was paid is the plugin's own mark on that row: not paid when the pay
+step binds the payment, paid once the plugin itself confirms the order for it, never the order's
+status alone, which you may change by hand (a row written before 2.2.1 has none: its state
+decided paid, or a status past waiting and not ended, counts as paid). A note is marked written on the order's row only once VirtueMart's history holds it,
+read back by its comment. The order's comment names what the payment captured and refunded, its
+dispute with the dispute's reason, the gateway, its transaction ID and the payment's ID; the
+plugin's table keeps the payment's ID, its app, the gateway's transaction ID, the state decided
+and its revision, the notes written and the paid mark, and the payment (with no buyer's proof in
 it).
 
 ## Events
@@ -209,7 +214,9 @@ whatever the mode; the sandbox app's only while the store is in sandbox mode, so
 never confirms an order of a live store. It reads the payment back from Paymenthood with that
 app's key, takes the order its reference names, and applies the payment when it is the one bound
 to the order, all of it with the connection the event was authenticated with. Paymenthood sends
-any answer but `2xx` again, for about a day, so it answers:
+any answer but `2xx` again (a live shop's event for 10 days, after which it shows as failed in
+Paymenthood's console, whose **Send all now** sends all of the shop's failed events again, and its
+waiting ones at once), so it answers:
 
 - `200` when the event was processed, and when the store will never act on it, logged as
   skipped: a test event, a well-formed type the plugin does not act on, a sandbox event while the
@@ -297,6 +304,29 @@ git archive --format=zip -o paymenthood-virtuemart.zip v<version> -- . ':(exclud
 Joomla learns of the release from the update server the manifest names, <https://www.paymenthood.com/updates/joomla/plg_vmpayment_paymenthood.xml>. The website builds it from `_data/integrations/virtuemart.yml`: the release raises `software.version` there and puts the zip's SHA-256 in `joomla_update.sha256`, which Joomla checks before it installs the update. `php tests/manifest-check.php` fails when the manifest names another update server, or when the README's table or the head of its version history and the manifest differ.
 
 ## Version history
+
+### 2.2.1 (2026-12-03)
+
+- An order whose payment Paymenthood already shows as captured and then refunded, disputed or held
+  (as the first news of a payment can) is never confirmed. Refunded in full, or its dispute lost,
+  before the order was paid, it is cancelled, where 2.2.0 set it to refunded or failed and told
+  the buyer so; the comment names what was captured and refunded, or the dispute and its reason.
+- Whether an order was paid is the plugin's own mark, set when the plugin itself confirms the order
+  for its payment (and set to not paid when the pay step binds the payment), never the order's
+  status alone. An order is confirmed once: one you set back to pending is not confirmed again by a
+  later read of the same capture (no second mail or stock change). A refund in full takes a paid
+  order to refunded, as in 2.2.0, one you set back to pending or cancelled by hand since too; a lost
+  dispute takes it to failed, one you set back to pending too, while one you cancelled by hand stays
+  cancelled, the lost dispute noted. An order never paid that you cancelled, or moved on, by hand
+  stays as it is, where 2.2.0 set it to refunded, and the refund or the lost dispute is noted once.
+- A part refunded, an open dispute (a part refunded or a review hold beside it is noted too), a
+  review hold (of an authorized payment too), a refund on its way or an outcome not known yet
+  leaves an order still waiting for its payment pending for you to settle, with a note in its
+  history once. Each note names what the payment captured (or authorized), and the dispute's
+  reason where Paymenthood gives one; it is noted again where that changes (a held payment
+  captured, a dispute given its reason), a dispute opening beside a hold does not note the hold
+  again once it ends, and an order noted by 2.2.0 gets no second note for the same dispute or
+  amount.
 
 ### 2.2.0 (2026-12-02)
 

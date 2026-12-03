@@ -1523,10 +1523,45 @@ function noteEvent(array $payment, string $notes = ''): array
     return sandboxEvent();
 }
 
-/** The notes the order's payment row keeps. */
+/** The notes the order's payment row keeps, by kind. */
 function notesKept(): array
 {
-    return (array) json_decode((string) (row()['paymenthood_notes'] ?? ''), true);
+    $notes = (array) json_decode((string) (row()['paymenthood_notes'] ?? ''), true);
+    ksort($notes);
+
+    return $notes;
+}
+
+// The notes' texts, written out here as the language file should have them: never read from it, so a wrong text there fails.
+
+function noteOfDispute(string $reason = '', string $captured = '12.50 EUR'): string
+{
+    return 'PaymentHood: a dispute was opened on payment ' . PAYMENT_ID . ' (captured: ' . $captured . '). The order\'s status stays as it'
+        . ' is until the dispute is decided.' . ($reason !== '' ? ' The dispute\'s reason: ' . $reason . '.' : '');
+}
+
+function noteOfLostDispute(string $reason = '', string $captured = '12.50 EUR'): string
+{
+    return 'PaymentHood: the dispute on payment ' . PAYMENT_ID . ' (captured: ' . $captured . ') was lost. The order\'s status stays as it'
+        . ' is.' . ($reason !== '' ? ' The dispute\'s reason: ' . $reason . '.' : '');
+}
+
+function noteOfRefund(string $amount, string $captured = '12.50 EUR'): string
+{
+    return 'PaymentHood: ' . $amount . ' of payment ' . PAYMENT_ID . ' was refunded (captured: ' . $captured . ').';
+}
+
+function noteOfHold(string $why, string $amount = '12.50 EUR'): string
+{
+    $payment = PAYMENT_ID;
+
+    return [
+        'review'     => "PaymentHood: payment $payment (captured: $amount) is held for review. The order's status stays as it is until PaymentHood releases it.",
+        'authorized' => "PaymentHood: payment $payment (authorized: $amount) is held for review. The order's status stays as it is until PaymentHood releases it.",
+        'refund'     => "PaymentHood: a refund of payment $payment (captured: $amount) is on its way. The order's status stays as it is.",
+        'unknown'    => "PaymentHood: the outcome of the last operation on payment $payment (captured: $amount) is not known yet. The order's status stays as it is until it is known.",
+        'other'      => "PaymentHood: payment $payment (captured: $amount) is not ready to fulfil yet. The order's status stays as it is.",
+    ][$why];
 }
 
 $disputed = payment('captured', ['dispute' => ['status' => 'open'], 'readyForFulfillment' => false]);
@@ -1535,29 +1570,32 @@ $partly   = static function (string $value): array {
 };
 
 noteEvent($disputed);
-check('an open dispute is noted, and the payment row keeps it as noted', (World::$statusUpdates[0][2] ?? '')
-    === sprintf(World::text('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_OPEN'), PAYMENT_ID) && notesKept() === ['dispute' => 'open']
-    && (row()['paymenthood_payment_state'] ?? '') === 'dispute_open');
+check('an open dispute is noted with what the payment captured, and the payment row keeps it as noted', (World::$statusUpdates[0][2] ?? '')
+    === noteOfDispute() && notesKept() === ['dispute' => 'open -', 'paid' => '1'] && (row()['paymenthood_payment_state'] ?? '') === 'dispute_open');
 
 noteEvent($disputed, '{"dispute":"open"}');
 check('the same dispute open is not noted twice', World::$statusUpdates === []);
 
+noteEvent(payment('captured', ['dispute' => ['status' => 'open', 'reason' => 'fraudulent'], 'readyForFulfillment' => false]), '{"dispute":"open"}');
+check('a dispute 2.2.0 noted open is the same open dispute with its reason: no second note after the update, its reason kept for later',
+    World::$statusUpdates === [] && notesKept() === ['dispute' => 'open f4d089ec', 'paid' => '1']);
+
 noteEvent(payment('captured'), '{"dispute":"open"}');
-check('once it is no longer open (won, ready again), the mark goes', notesKept() === [] && World::$statusUpdates === []);
+check('once it is no longer open (won, ready again), the mark goes', notesKept() === ['paid' => '1'] && World::$statusUpdates === []);
 
 noteEvent($disputed, '');
 check('so a dispute that opens after it is noted again', count(World::$statusUpdates) === 1);
 
-noteEvent($partly('2.50'));
-check('a part refunded is noted with its amount', (World::$statusUpdates[0][2] ?? '')
-    === sprintf(World::text('VMPAYMENT_PAYMENTHOOD_NOTE_PARTIAL_REFUND'), '2.50 EUR', PAYMENT_ID) && notesKept() === ['refund' => '2.50 EUR']);
+noteEvent($partly('3.75'));
+check('a part refunded is noted with its amount, beside what was captured', (World::$statusUpdates[0][2] ?? '') === noteOfRefund('3.75 EUR')
+    && notesKept() === ['paid' => '1', 'refund' => '3.75 EUR']);
 
-noteEvent($partly('2.50'), '{"refund":"2.50 EUR"}');
+noteEvent($partly('3.75'), '{"refund":"3.75 EUR"}');
 check('the same amount is not noted twice', World::$statusUpdates === []);
 
-noteEvent($partly('5.00'), '{"refund":"2.50 EUR"}');
-check('a larger amount refunded is noted again', (World::$statusUpdates[0][2] ?? '')
-    === sprintf(World::text('VMPAYMENT_PAYMENTHOOD_NOTE_PARTIAL_REFUND'), '5.00 EUR', PAYMENT_ID) && notesKept() === ['refund' => '5.00 EUR']);
+noteEvent($partly('6.25'), '{"refund":"3.75 EUR"}');
+check('a larger amount refunded is noted again', (World::$statusUpdates[0][2] ?? '') === noteOfRefund('6.25 EUR')
+    && notesKept() === ['paid' => '1', 'refund' => '6.25 EUR']);
 
 foreach (['failHistoryWrites' => 'writes no history entry', 'loseHistoryComments' => 'writes an entry without the note\'s comment'] as $knob => $what) {
     shop($disputed, false);
@@ -1572,8 +1610,8 @@ foreach (['failHistoryWrites' => 'writes no history entry', 'loseHistoryComments
     World::${$knob} = false;
     $answer = sandboxEvent();
     check("so the event sent again writes it, read back by its comment, and marks it written only then", $answer[0] === 200
-        && (World::$statusUpdates[0][2] ?? '') === sprintf(World::text('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_OPEN'), PAYMENT_ID)
-        && notesKept() === ['dispute' => 'open'] && World::$transactions === ['start', 'commit']);
+        && (World::$statusUpdates[0][2] ?? '') === noteOfDispute() && notesKept() === ['dispute' => 'open -', 'paid' => '1']
+        && World::$transactions === ['start', 'commit']);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1603,33 +1641,36 @@ function note(): string
 }
 
 $full    = ['refundedAmount' => ['value' => '12.50', 'currency' => 'EUR'], 'readyForFulfillment' => false];
-$partial = ['refundedAmount' => ['value' => '2.50', 'currency' => 'EUR'], 'readyForFulfillment' => false];
+$partial = ['refundedAmount' => ['value' => '3.75', 'currency' => 'EUR'], 'readyForFulfillment' => false];
+$review  = ['review' => ['status' => 'held', 'reasons' => ['risk']], 'readyForFulfillment' => false];
 
+// [the payment, the order's status before and after it, the note it leaves ('' for none)]
 foreach ([
-    'captured and ready to fulfil: confirmed'                      => [payment('captured'), 'P', 'C'],
-    'a capture short of what the order is owed: left, and logged'  => [payment('captured', ['capturedAmount' => ['value' => '10.00', 'currency' => 'EUR']]), 'P', 'P'],
-    'a capture in another currency: left'                          => [payment('captured', ['capturedAmount' => ['value' => '12.50', 'currency' => 'USD']]), 'P', 'P'],
-    'ready, with no captured amount: left (its amount is never the capture)' => [payment('captured', ['capturedAmount' => null]), 'P', 'P'],
-    'ready, with a captured amount that is no money object: left'  => [payment('captured', ['capturedAmount' => '12.50']), 'P', 'P'],
-    'ready, with a captured amount of no currency: left'           => [payment('captured', ['capturedAmount' => ['value' => '12.50']]), 'P', 'P'],
-    'refunded in full: refunded'                                   => [payment('captured', $full), 'C', 'R'],
-    'a status this version does not know: nothing changes'         => [payment('disputed'), 'P', 'P'],
-    'refunded in full after shipping: refunded'                    => [payment('captured', $full), 'S', 'R'],
-    'a part refunded: a note, the status as it is'                 => [payment('captured', $partial), 'C', 'C'],
-    'an open dispute: a note, the status as it is'                 => [payment('captured', ['dispute' => ['status' => 'open'], 'readyForFulfillment' => false]), 'C', 'C'],
-    'a lost dispute: the failed status'                            => [payment('captured', ['dispute' => ['status' => 'lost'], 'readyForFulfillment' => false]), 'C', 'D'],
-    'a won dispute, ready again, of an order confirmed: as it is'  => [payment('captured', ['dispute' => ['status' => 'won', 'reason' => 'fraudulent']]), 'C', 'C'],
-    'captured, held for review: nothing changes'                   => [payment('captured', ['review' => ['status' => 'held', 'reasons' => ['risk']], 'readyForFulfillment' => false]), 'P', 'P'],
-    'captured, a refund on its way: nothing changes'               => [payment('captured', ['pendingOperation' => 'refund', 'readyForFulfillment' => false]), 'C', 'C'],
-    'captured, an outcome a person checks: nothing changes'        => [payment('captured', ['lastOperationResult' => 'unknown', 'readyForFulfillment' => false]), 'C', 'C'],
-    'failed: the failed status'                                    => [payment('failed', ['failureReason' => 'Declined']), 'P', 'D'],
-    'expired: the failed status, as an unpaid payment that ended'  => [payment('expired'), 'P', 'D'],
-    'canceled: the cancelled status'                               => [payment('canceled'), 'P', 'X'],
-    'created: nothing changes'                                     => [payment('created'), 'P', 'P'],
-    'pending: nothing changes'                                     => [payment('pending', ['pendingOperation' => 'authorize']), 'P', 'P'],
-    'authorized: nothing changes'                                  => [payment('authorized'), 'P', 'P'],
-] as $what => [$payment, $before, $after]) {
-    check($what, stateAfter($payment, $before) === $after);
+    'captured and ready to fulfil: confirmed'                      => [payment('captured'), 'P', 'C', ''],
+    'a capture short of what the order is owed: left, and logged'  => [payment('captured', ['capturedAmount' => ['value' => '10.00', 'currency' => 'EUR']]), 'P', 'P', ''],
+    'a capture in another currency: left'                          => [payment('captured', ['capturedAmount' => ['value' => '12.50', 'currency' => 'USD']]), 'P', 'P', ''],
+    'ready, with no captured amount: left (its amount is never the capture)' => [payment('captured', ['capturedAmount' => null]), 'P', 'P', ''],
+    'ready, with a captured amount that is no money object: left'  => [payment('captured', ['capturedAmount' => '12.50']), 'P', 'P', ''],
+    'ready, with a captured amount of no currency: left'           => [payment('captured', ['capturedAmount' => ['value' => '12.50']]), 'P', 'P', ''],
+    'refunded in full: refunded'                                   => [payment('captured', $full), 'C', 'R', ''],
+    'a status this version does not know: nothing changes'         => [payment('disputed'), 'P', 'P', ''],
+    'refunded in full after shipping: refunded'                    => [payment('captured', $full), 'S', 'R', ''],
+    'a part refunded: a note, the status as it is'                 => [payment('captured', $partial), 'C', 'C', noteOfRefund('3.75 EUR')],
+    'an open dispute: a note, the status as it is'                 => [payment('captured', ['dispute' => ['status' => 'open'], 'readyForFulfillment' => false]), 'C', 'C', noteOfDispute()],
+    'a lost dispute: the failed status'                            => [payment('captured', ['dispute' => ['status' => 'lost'], 'readyForFulfillment' => false]), 'C', 'D', ''],
+    'a won dispute, ready again, of an order confirmed: as it is'  => [payment('captured', ['dispute' => ['status' => 'won', 'reason' => 'fraudulent']]), 'C', 'C', ''],
+    'captured, held for review: a note, the status as it is'       => [payment('captured', $review), 'P', 'P', noteOfHold('review')],
+    'captured, a refund on its way: a note, the status as it is'   => [payment('captured', ['pendingOperation' => 'refund', 'readyForFulfillment' => false]), 'C', 'C', noteOfHold('refund')],
+    'captured, an outcome a person checks: a note, the status as it is' => [payment('captured', ['lastOperationResult' => 'unknown', 'readyForFulfillment' => false]), 'C', 'C', noteOfHold('unknown')],
+    'failed: the failed status'                                    => [payment('failed', ['failureReason' => 'Declined']), 'P', 'D', ''],
+    'expired: the failed status, as an unpaid payment that ended'  => [payment('expired'), 'P', 'D', ''],
+    'canceled: the cancelled status'                               => [payment('canceled'), 'P', 'X', ''],
+    'created: nothing changes'                                     => [payment('created'), 'P', 'P', ''],
+    'pending: nothing changes'                                     => [payment('pending', ['pendingOperation' => 'authorize']), 'P', 'P', ''],
+    'authorized: nothing changes'                                  => [payment('authorized'), 'P', 'P', ''],
+    'authorized, held for review: a note, the status as it is'     => [payment('authorized', ['review' => ['status' => 'held', 'reasons' => ['risk']]]), 'P', 'P', noteOfHold('authorized')],
+] as $what => [$payment, $before, $after, $noted]) {
+    check($what, stateAfter($payment, $before) === $after && note() === $noted);
 }
 
 stateAfter(payment('captured', ['capturedAmount' => ['value' => '10.00', 'currency' => 'EUR']]));
@@ -1638,15 +1679,16 @@ check('and the short capture is in the log', logged('the captured amount does no
 stateAfter(payment('captured', ['capturedAmount' => null]));
 check('and a capture of no amount', logged('the payment has no captured amount'));
 
-check('a refund in another currency than the capture tells nothing of the whole: no status, and no note',
+check('a refund in another currency than the capture tells nothing of the whole: no status; the refund and the hold noted',
     stateAfter(payment('captured', ['refundedAmount' => ['value' => '12.50', 'currency' => 'USD'], 'readyForFulfillment' => false]), 'C') === 'C'
-    && World::$statusUpdates === []);
+    && note() === noteOfRefund('12.50 USD') . ' ' . noteOfHold('other') && count(World::$statusUpdates) === 1);
 check('nor a refund beside no captured amount', stateAfter(payment('captured', $full + ['capturedAmount' => null]), 'C') === 'C'
-    && World::$statusUpdates === []);
+    && note() === noteOfRefund('12.50 EUR', 'not told') . ' ' . noteOfHold('other', 'not told') && count(World::$statusUpdates) === 1);
 
 check('nor a refund and a capture both in another currency than the order\'s', stateAfter(payment('captured', [
     'capturedAmount' => ['value' => '12.50', 'currency' => 'USD'], 'refundedAmount' => ['value' => '12.50', 'currency' => 'USD'],
-    'readyForFulfillment' => false]), 'C') === 'C' && World::$statusUpdates === []);
+    'readyForFulfillment' => false]), 'C') === 'C' && note() === noteOfRefund('12.50 USD', '12.50 USD') . ' ' . noteOfHold('other', '12.50 USD')
+    && count(World::$statusUpdates) === 1);
 
 foreach ([
     'an exponent'                   => '1.25e1',
@@ -1660,8 +1702,8 @@ foreach ([
         'currency' => 'EUR']])) === 'P' && (row()['paymenthood_payment_state'] ?? '') === 'pending');
 }
 
-check('nor is a refund of a value that is no decimal string weighed', stateAfter(payment('captured', ['refundedAmount' => ['value' => 12.5,
-    'currency' => 'EUR'], 'readyForFulfillment' => false]), 'C') === 'C' && World::$statusUpdates === []);
+check('nor is a refund of a value that is no decimal string weighed, or named', stateAfter(payment('captured', ['refundedAmount' => ['value' => 12.5,
+    'currency' => 'EUR'], 'readyForFulfillment' => false]), 'C') === 'C' && note() === noteOfHold('other') && count(World::$statusUpdates) === 1);
 
 stateAfter(payment('captured', ['capturedAmount' => ['value' => '10.00', 'currency' => 'EUR']]));
 check('a capture decide() turns down is kept as pending on the payment row, never as paid', (row()['paymenthood_payment_state'] ?? '') === 'pending');
@@ -1670,12 +1712,11 @@ stateAfter(payment('captured'), 'S');
 check('one that covers the order is kept as paid, though the shipped order\'s status stays', (row()['paymenthood_payment_state'] ?? '') === 'paid');
 
 stateAfter(payment('captured', ['dispute' => ['status' => 'open'], 'readyForFulfillment' => false]), 'C');
-check('the note of an open dispute names the payment, and the buyer is not told', note()
-    === sprintf(World::text('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_OPEN'), PAYMENT_ID) && World::$statusUpdates[0][1] === 'C');
+check('the note of an open dispute names the payment and what it captured, and the buyer is not told', note() === noteOfDispute()
+    && World::$statusUpdates[0][1] === 'C');
 
 stateAfter(payment('captured', $partial), 'C');
-check('the note of a part refunded names the amount and the payment', note()
-    === sprintf(World::text('VMPAYMENT_PAYMENTHOOD_NOTE_PARTIAL_REFUND'), '2.50 EUR', PAYMENT_ID));
+check('the note of a part refunded names the amount, the payment and what it captured', note() === noteOfRefund('3.75 EUR'));
 
 foreach (['S' => 'shipped', 'F' => 'completed', 'C' => 'confirmed', 'R' => 'refunded'] as $status => $what) {
     check("a capture never sets an order $what back to confirmed", stateAfter(payment('captured'), $status) === $status
@@ -1690,9 +1731,189 @@ foreach (['C' => 'confirmed (paid)', 'R' => 'refunded', 'X' => 'cancelled alread
 check('and says why in the log', logged('is not waiting for payment'));
 
 foreach (['R' => 'refunded', 'X' => 'cancelled', 'D' => 'failed'] as $status => $what) {
-    check("a lost dispute leaves an order $what as it is", stateAfter(payment('captured', ['dispute' => ['status' => 'lost'],
-        'readyForFulfillment' => false]), $status) === $status);
+    check("a lost dispute leaves an order $what as it is, and is noted once", stateAfter(payment('captured', ['dispute' => ['status' => 'lost'],
+        'readyForFulfillment' => false]), $status) === $status && note() === noteOfLostDispute());
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('A store\'s first read of a payment that shows several steps at once');
+
+const NEWER_REVISION = '639010134724430000';
+
+/**
+ * The first event of the order's payment, which the pay step bound to the order and left pending (nothing applied yet), read
+ * as $payment; failed and cancelled have codes of their own.
+ */
+function firstRead(array $payment): array
+{
+    shop($payment);
+    World::$methods[World::METHOD_ID] = World::method(['status_failed' => 'D', 'status_cancelled' => 'X']);
+
+    return sandboxEvent();
+}
+
+/** The same payment read again, at a newer revision, with $fields in place of its own. */
+function readAgain(array $payment, array $fields = []): array
+{
+    paymenthood(['revision' => NEWER_REVISION] + $fields + $payment);
+
+    return sandboxEvent();
+}
+
+/** The comment of a status change by an event: the state decided, then what the payment tells ($told). */
+function changeComment(string $state, string $told): string
+{
+    return "Status changed by PaymentHood Event. State: {$state}.{$told} Gateway: Stripe. TxID: pi_3Q8xTx2eZvKYlo2C. PaymentID: " . PAYMENT_ID . '.';
+}
+
+$opened = ['dispute' => ['status' => 'open', 'reason' => 'fraudulent'], 'readyForFulfillment' => false];
+
+// [the payment's fields, the order's status after it, the buyer told (1) or not (0), the comment or note, the state the payment
+// row keeps, the notes it keeps]
+foreach ([
+    'captured and refunded in full: cancelled, never confirmed nor refunded, the amounts in its comment'
+        => [$full, 'X', 1, changeComment('refunded', ' Captured: 12.50 EUR. Refunded: 12.50 EUR.'), 'refunded',
+            ['paid' => '0', 'refund' => '12.50 EUR']],
+    'captured, its dispute lost: cancelled, never confirmed nor failed, the capture and the reason in its comment'
+        => [['dispute' => ['status' => 'lost', 'reason' => 'fraudulent'], 'readyForFulfillment' => false], 'X', 1,
+            changeComment('dispute_lost', ' Captured: 12.50 EUR. Dispute: lost, reason: fraudulent.'), 'dispute_lost',
+            ['dispute' => 'lost f4d089ec', 'paid' => '0']],
+    'captured, a part refunded: pending, a note of the refund and the capture'
+        => [$partial, 'P', 0, noteOfRefund('3.75 EUR'), 'partially_refunded', ['paid' => '0', 'refund' => '3.75 EUR']],
+    'captured, a dispute open: pending, a note of the capture and the dispute\'s reason'
+        => [$opened, 'P', 0, noteOfDispute('fraudulent'), 'dispute_open', ['dispute' => 'open f4d089ec', 'paid' => '0']],
+    'captured, a part refunded and a dispute open: pending, a note of both'
+        => [$partial + $opened, 'P', 0, noteOfDispute('fraudulent') . ' ' . noteOfRefund('3.75 EUR'), 'dispute_open',
+            ['dispute' => 'open f4d089ec', 'paid' => '0', 'refund' => '3.75 EUR']],
+    'captured, a dispute open and held for review: pending, a note of both'
+        => [$opened + $review, 'P', 0, noteOfDispute('fraudulent') . ' ' . noteOfHold('review'), 'dispute_open',
+            ['dispute' => 'open f4d089ec', 'hold' => 'review 12.50 EUR', 'paid' => '0']],
+    'captured, held for review: pending, a note of the capture and the hold'
+        => [$review, 'P', 0, noteOfHold('review'), 'held', ['hold' => 'review 12.50 EUR', 'paid' => '0']],
+    'captured, a refund on its way: pending, a note of the capture and the refund to come'
+        => [['pendingOperation' => 'refund', 'readyForFulfillment' => false], 'P', 0, noteOfHold('refund'), 'held',
+            ['hold' => 'refund 12.50 EUR', 'paid' => '0']],
+    'captured, an outcome a person checks: pending, a note of the capture and the outcome not known'
+        => [['lastOperationResult' => 'unknown', 'readyForFulfillment' => false], 'P', 0, noteOfHold('unknown'), 'held',
+            ['hold' => 'unknown 12.50 EUR', 'paid' => '0']],
+] as $what => [$fields, $status, $told, $comment, $decided, $notes]) {
+    $answer = firstRead(payment('captured', $fields));
+    check("a first read, $what", $answer[0] === 200 && World::$orders[ORDER_ID]->order_status === $status
+        && World::$statusUpdates === [[ORDER_ID, $status, $comment, $told]] && (row()['paymenthood_payment_state'] ?? '') === $decided
+        && notesKept() === $notes && World::$transactions === ['start', 'commit']);
+
+    $answer = readAgain(payment('captured', $fields));
+    check('... and read again, newer: nothing more changed or noted, its revision kept', $answer[0] === 200
+        && World::$orders[ORDER_ID]->order_status === $status && World::$statusUpdates === [] && notesKept() === $notes
+        && (row()['paymenthood_revision'] ?? '') === NEWER_REVISION);
+}
+
+firstRead(payment('authorized', ['review' => ['status' => 'held', 'reasons' => ['risk']]]));
+check('a first read, authorized and held for review: pending, a note of what was authorized and the hold', note() === noteOfHold('authorized')
+    && World::$orders[ORDER_ID]->order_status === 'P' && notesKept() === ['hold' => 'review -', 'paid' => '0']);
+readAgain(payment('authorized', ['review' => ['status' => 'held', 'reasons' => ['risk']]]));
+check('... and read again, newer: no second note', World::$statusUpdates === [] && World::$orders[ORDER_ID]->order_status === 'P');
+
+// A hold is noted while it holds: a dispute beside it keeps its mark, so the dispute's end does not note it again.
+firstRead(payment('captured', $review));
+readAgain(payment('captured', $review), $opened + ['readyForFulfillment' => false]);
+check('a dispute opened while the payment is held for review: the dispute noted alone, the hold\'s mark kept', note() === noteOfDispute('fraudulent')
+    && notesKept() === ['dispute' => 'open f4d089ec', 'hold' => 'review 12.50 EUR', 'paid' => '0']);
+paymenthood(payment('captured', $review + ['revision' => '639010134724440000', 'dispute' => ['status' => 'won', 'reason' => 'fraudulent']]));
+sandboxEvent();
+check('... and won, still held for review: no second note of the hold', World::$statusUpdates === [] && notesKept() === ['hold' => 'review 12.50 EUR', 'paid' => '0']);
+
+firstRead(payment('captured', $review));
+readAgain(payment('captured'));
+check('a hold released: the order confirmed, the hold\'s mark gone and the paid mark set', World::$orders[ORDER_ID]->order_status === 'C'
+    && notesKept() === ['paid' => '1'] && (row()['paymenthood_payment_state'] ?? '') === 'paid');
+paymenthood(payment('captured', $review + ['revision' => '639010134724440000']));
+sandboxEvent();
+check('... so a later hold is noted again, the paid order as it is', note() === noteOfHold('review') && World::$orders[ORDER_ID]->order_status === 'C'
+    && notesKept() === ['hold' => 'review 12.50 EUR', 'paid' => '1']);
+
+// Whether the order took its payment as paid is the plugin's own mark, never the order's status alone, which the merchant
+// may change by hand, nor the state the row decided last.
+firstRead(payment('captured'));
+readAgain(payment('captured', $partial));
+World::$orders[ORDER_ID]->order_status = 'P';
+paymenthood(payment('captured', $full + ['revision' => '639010134724440000']));
+sandboxEvent();
+check('a paid order, a part of it refunded since (the state last decided), which the merchant set back to pending, then refunded'
+    . ' in full: refunded, by the paid mark, never cancelled as unpaid', World::$orders[ORDER_ID]->order_status === 'R'
+    && (World::$statusUpdates[0][3] ?? 0) === 1);
+
+firstRead(payment('captured'));
+World::$orders[ORDER_ID]->order_status = 'P';
+readAgain(payment('captured'));
+check('a paid order the merchant set back to pending: the same capture read again, newer, never confirms it again (its success,'
+    . ' its mail and stock, runs once), and its revision is kept', World::$orders[ORDER_ID]->order_status === 'P'
+    && World::$statusUpdates === [] && (row()['paymenthood_revision'] ?? '') === NEWER_REVISION && logged('is never confirmed again'));
+
+firstRead(payment('captured', $review));
+readAgain(payment('captured'));
+check('a hold released: the first confirmation, as ever', World::$orders[ORDER_ID]->order_status === 'C' && notesKept() === ['paid' => '1']);
+
+firstRead(payment('captured'));
+World::$orders[ORDER_ID]->order_status = 'X';
+readAgain(payment('captured', $full));
+check('a paid order the merchant cancelled, then refunded in full: refunded, the buyer told, the comment naming the refund',
+    World::$statusUpdates === [[ORDER_ID, 'R', changeComment('refunded', ' Captured: 12.50 EUR. Refunded: 12.50 EUR.'), 1]]
+    && notesKept() === ['paid' => '1', 'refund' => '12.50 EUR']);
+
+firstRead(payment('captured'));
+World::$orders[ORDER_ID]->order_status = 'X';
+readAgain(payment('captured', ['dispute' => ['status' => 'lost'], 'readyForFulfillment' => false]));
+check('a paid order the merchant cancelled, then its dispute lost: cancelled as it is, the lost dispute noted',
+    World::$orders[ORDER_ID]->order_status === 'X' && note() === noteOfLostDispute());
+
+firstRead(payment('created'));
+World::$orders[ORDER_ID]->order_status = 'X';
+readAgain(payment('captured', $full));
+check('an order never paid, which the merchant cancelled, then refunded in full: cancelled as it is, the refund noted',
+    World::$orders[ORDER_ID]->order_status === 'X' && note() === noteOfRefund('12.50 EUR') && notesKept() === ['paid' => '0', 'refund' => '12.50 EUR']);
+paymenthood(payment('captured', $full + ['revision' => '639010134724440000']));
+sandboxEvent();
+check('... and read again: no second line', World::$statusUpdates === []);
+
+firstRead(payment('created'));
+World::$orders[ORDER_ID]->order_status = 'X';
+readAgain(payment('captured'));
+check('a covering capture of an order the merchant cancelled: cancelled as it is, and never marked paid, as the plugin confirmed'
+    . ' nothing', World::$orders[ORDER_ID]->order_status === 'X' && World::$statusUpdates === [] && notesKept() === ['paid' => '0']);
+paymenthood(payment('captured', $full + ['revision' => '639010134724440000']));
+sandboxEvent();
+check('... so a refund in full then leaves it cancelled, the refund noted, never refunded as a paid order',
+    World::$orders[ORDER_ID]->order_status === 'X' && note() === noteOfRefund('12.50 EUR'));
+
+// The pay step binds the payment marked not paid, so a row of 2.2.1 is never read as one from before it.
+shop();
+confirm();
+check('the pay step binds the payment marked not paid', notesKept() === ['paid' => '0'] && World::$orders[ORDER_ID]->order_status === 'P');
+World::$orders[ORDER_ID]->order_status = 'S';
+paymenthood(payment('captured', $full));
+sandboxEvent();
+check('... so an order the merchant moved on by hand (shipped) before any event, then refunded in full, is never refunded as a'
+    . ' paid order: its status as it is, the refund noted, the buyer not told', World::$orders[ORDER_ID]->order_status === 'S'
+    && note() === noteOfRefund('12.50 EUR'));
+
+shop(payment('captured', $full), false);
+World::recordPayment(ORDER_ID, PAYMENT_ID, World::SANDBOX_APP, 'paid', 12.5, '639010134724400000');
+World::$methods[World::METHOD_ID] = World::method(['status_failed' => 'D', 'status_cancelled' => 'X']);
+sandboxEvent();
+check('a row from before 2.2.1, decided paid, with no mark, its order set back to pending: refunded as paid, and marked',
+    World::$orders[ORDER_ID]->order_status === 'R' && notesKept() === ['paid' => '1', 'refund' => '12.50 EUR']);
+
+// What a note tells is its key: what was captured beside a hold, the reason beside a dispute.
+firstRead(payment('authorized', ['review' => ['status' => 'held', 'reasons' => ['risk']]]));
+readAgain(payment('captured', $review));
+check('an authorized payment held for review, captured while the review holds: noted again, with what was captured',
+    note() === noteOfHold('review') && notesKept() === ['hold' => 'review 12.50 EUR', 'paid' => '0']);
+
+firstRead(payment('captured', ['dispute' => ['status' => 'open'], 'readyForFulfillment' => false]));
+readAgain(payment('captured', $opened));
+check('an open dispute that gains its reason: noted again, with the reason', note() === noteOfDispute('fraudulent')
+    && notesKept() === ['dispute' => 'open f4d089ec', 'paid' => '0']);
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('The order in the administrator');

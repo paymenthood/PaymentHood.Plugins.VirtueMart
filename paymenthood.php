@@ -1086,7 +1086,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
      * An event of one of the shop's two apps: a CloudEvent naming a payment, which is read back from the API with that
      * app's key, and applied to its order under a short lock of the order's row when it is the payment bound to the order
      * (applyPayment()), all of it with the connection the event was authenticated with. PaymentHood sends any answer but
-     * 2xx again, for about a day, so: 200 when it was processed, and when the store will never act on it (logged as
+     * 2xx again (a live shop's event for 10 days; then it shows as failed in PaymentHood's console, whose Send all now sends
+     * the shop's failed events again), so: 200 when it was processed, and when the store will never act on it (logged as
      * skipped); 400 or 401 when it is malformed or not authenticated; 5xx when it may be taken later. Each refusal or skip
      * is logged in one line, with its reason alone: never a token, a secret, a header or the body.
      */
@@ -1682,7 +1683,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $state   = self::stateOf($payment, $due['currency']);
             $current = $locked['order_status'];
 
-            [$newStatus, $note, $decided, $notes, $reason] = $this->decide($state, $current, $payment, $due, $bound['notes']);
+            [$newStatus, $note, $decided, $notes, $reason] = $this->decide($state, $current, $payment, $due, $bound['notes'], $bound['state']);
 
             $this->log(
                 sprintf('%s: order %d in status %s, payment %s in state %s (status %s, revision %s) -> %s', $trigger, $orderId, $current,
@@ -1764,7 +1765,9 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 }
 
                 if ($bound === null) {
-                    // Nothing is applied yet: the state, the revision and the notes are left to the first apply.
+                    // Nothing is applied yet: the state, the revision and the notes are left to the first apply, but for
+                    // the mark that the order is not paid yet, so the legacy reading of a row with none (decide()) is for
+                    // rows from before 2.2.1 alone.
                     $this->storePSPluginInternalData($fields + [
                         'virtuemart_order_id'         => $orderId,
                         'order_number'                => (string) $orderBT->order_number,
@@ -1777,7 +1780,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                         'paymenthood_app_id'          => $appId,
                         'paymenthood_payment_state'   => '',
                         'paymenthood_revision'        => '',
-                        'paymenthood_notes'           => '',
+                        'paymenthood_notes'           => '{"paid":"0"}',
                         'paymenthood_cart_emptied'    => '',
                         'paymenthood_fullresponse'    => self::kept($payment),
                     ]);
@@ -1883,33 +1886,58 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /**
      * What a payment's state does to its order in its current status, and what is kept of it: [new status or null, note or
      * null, the state decided (kept on the payment row), the notes as they are to be kept, why neither status nor note].
-     * Each goes forward, from a status the order can be in before it:
-     *   paid              the success status: only for an order still waiting for its payment, and only where the captured
-     *                     amount covers what the order is owed now, in its currency; a capture that does not (none, short,
-     *                     in another currency) is decided pending, never paid
-     *   refunded          the refunded status (a refund in full), from any other status
-     *   dispute_lost      the failed status, but for an order refunded, failed or cancelled already
-     *   failed, expired   the failed status; canceled, the cancelled status: only for an order still waiting for its payment
-     *   dispute_open      a note in the order's history, once for each dispute of the payment
-     *   partially_refunded  a note in the order's history, once for each amount refunded of the payment
-     *   pending           nothing yet
      *
-     * @param array $due   amountDue()'s: what the order is owed now
-     * @param array $notes The notes the order's payment row keeps: each kind's value when its note was written
+     * Whether the order took its payment as paid is the plugin's own mark among the notes ('paid'): '0' when the pay step
+     * binds the payment, '1' once the plugin itself confirms the order for it, never from the order's status alone, which
+     * the merchant may change by hand; a row from before 2.2.1 has none, so its last decided state, or a status past
+     * waiting and not ended, tells (and is marked). Each goes forward, from a status the order can be in before it:
+     *   paid              the success status: only for an order still waiting for its payment, only where the captured
+     *                     amount covers what the order is owed now, in its currency (a capture that does not, none, short
+     *                     or in another currency, is decided pending, never paid), and only once: an order the plugin
+     *                     confirmed for the payment never runs its success again, though a person put it back to waiting
+     *   refunded          an order paid: the refunded status (a refund in full), from any other, one cancelled by hand too;
+     *                     an order never paid that still waits for its payment: the cancelled status, as its payment did not
+     *                     go through; any other: its status as it is, the refund noted once
+     *   dispute_lost      an order paid: the failed status, but for one refunded, failed or cancelled already; one never
+     *                     paid that still waits for its payment: the cancelled status; any other: its status as it is, the
+     *                     lost dispute noted once
+     *   failed, expired   the failed status; canceled, the cancelled status: only for an order still waiting for its payment
+     *   dispute_open, partially_refunded, held   a note in the order's history, its status as it is
+     *   pending           nothing yet; an authorized payment held for review is noted
+     * A note tells what the payment captured, its refund, its dispute with the dispute's reason, and why it is held: each
+     * part once for what it tells, the dispute's while it is open or lost, the hold's while the payment is held for that
+     * reason (a dispute beside it too); an amount refunded once. A status change's comment tells the refund and the dispute,
+     * so they are marked told with it, and the never paid order a refund cancelled gets no second line of it.
+     *
+     * @param array  $due     amountDue()'s: what the order is owed now
+     * @param array  $notes   The notes the order's payment row keeps: each kind's value when its part was told, and 'paid'
+     * @param string $applied The state the order's payment row last decided ('' before the first)
      */
-    private function decide(string $state, string $current, array $payment, array $due, array $notes): array
+    private function decide(string $state, string $current, array $payment, array $due, array $notes, string $applied): array
     {
         $success    = $this->getStatusCode('success', 'C');
         $refunded   = $this->getStatusCode('refunded', 'R');
         $failed     = $this->getStatusCode('failed', 'X');
         $cancelled  = $this->getStatusCode('cancelled', 'X');
         $awaiting   = $this->isAwaitingPayment($current);
+        $isEnded    = in_array($current, [$refunded, $failed, $cancelled], true);
         $notWaiting = "its status {$current} is not waiting for payment";
 
-        // A dispute's note is written once while it is open: once it is not, the next one to open is noted again.
-        if ($state !== 'dispute_open') {
+        $paid          = isset($notes['paid']) ? $notes['paid'] === '1' : ($applied === 'paid' || (!$awaiting && !$isEnded));
+        $notes['paid'] = $paid ? '1' : '0';
+
+        $hold = self::holdOf($payment, $state);
+
+        if (!in_array($payment['dispute']['status'] ?? null, ['open', 'lost'], true)) {
             unset($notes['dispute']);
         }
+
+        if ($hold === null) {
+            unset($notes['hold']);
+        }
+
+        $reversal = self::disputeNote($payment) + self::refundNote($payment);
+        $parts    = $reversal + self::holdNote($payment, $hold);
 
         switch ($state) {
             case 'paid':
@@ -1919,15 +1947,29 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                     return [null, null, 'pending', $notes, $short];
                 }
 
-                return $awaiting ? [$success, null, 'paid', $notes, ''] : [null, null, 'paid', $notes, $notWaiting];
+                // Confirmed once: an order the plugin confirmed for this payment never runs its success again (its mails,
+                // stock), though a person put it back to waiting; and only the plugin's own confirmation marks it paid.
+                if ($paid) {
+                    return [null, null, 'paid', $notes, 'it was confirmed for this payment already, and is never confirmed again'];
+                }
+
+                if (!$awaiting) {
+                    return [null, null, 'paid', $notes, $notWaiting];
+                }
+
+                $notes['paid'] = '1';
+
+                return [$success, null, 'paid', $notes, ''];
 
             case 'refunded':
-                return $current === $refunded ? [null, null, $state, $notes, 'refunded already'] : [$refunded, null, $state, $notes, ''];
+                $to = $paid ? ($current !== $refunded ? $refunded : null) : ($awaiting ? $cancelled : null);
+
+                return $to !== null ? [$to, null, $state, self::marked($notes, $reversal), ''] : self::noteOnce($notes, $parts, $state);
 
             case 'dispute_lost':
-                return in_array($current, [$refunded, $failed, $cancelled], true)
-                    ? [null, null, $state, $notes, "its status {$current} has ended already"]
-                    : [$failed, null, $state, $notes, ''];
+                $to = $isEnded ? null : ($paid ? $failed : ($awaiting ? $cancelled : null));
+
+                return $to !== null ? [$to, null, $state, self::marked($notes, $reversal), ''] : self::noteOnce($notes, $parts, $state);
 
             case 'failed':
             case 'expired':
@@ -1937,42 +1979,158 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 return $awaiting ? [$cancelled, null, $state, $notes, ''] : [null, null, $state, $notes, $notWaiting];
 
             case 'dispute_open':
-                return self::noteOnce($notes, 'dispute', 'open', vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_OPEN', $payment['paymentId']),
-                    $state);
-
             case 'partially_refunded':
-                $amount = self::money($payment['refundedAmount']);
-
-                return self::noteOnce($notes, 'refund', $amount, vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_PARTIAL_REFUND', $amount,
-                    $payment['paymentId']), $state);
+            case 'held':
+                return self::noteOnce($notes, $parts, $state);
 
             default:
-                return [null, null, 'pending', $notes, 'it changes nothing yet'];
+                return $parts !== [] ? self::noteOnce($notes, $parts, 'pending') : [null, null, 'pending', $notes, 'it changes nothing yet'];
         }
+    }
+
+    /** The notes with these parts marked told, as a status change's comment tells them. */
+    private static function marked(array $notes, array $parts): array
+    {
+        foreach ($parts as $kind => [$value]) {
+            $notes[$kind] = $value;
+        }
+
+        return $notes;
     }
 
     /**
-     * A note of a kind, once for each value of it (the dispute's state, the amount refunded): decide()'s answer, with the
-     * value kept among the notes only where the note is written.
+     * Why a payment is held back, as its note tells it, or null: held for review ('review', an authorized payment too);
+     * and of a capture that its state notes, a refund on its way ('refund'), an outcome not known yet ('unknown'), or, held
+     * for none of these, 'other'.
      */
-    private static function noteOnce(array $notes, string $kind, string $value, string $note, string $state): array
+    private static function holdOf(array $payment, string $state): ?string
     {
-        if (($notes[$kind] ?? null) === $value) {
-            return [null, null, $state, $notes, 'noted already'];
-        }
-
-        $notes[$kind] = $value;
-
-        return [null, $note, $state, $notes, ''];
+        return match (true) {
+            ($payment['review']['status'] ?? null) === 'held'                       => 'review',
+            !in_array($state, ['held', 'dispute_open', 'partially_refunded'], true) => null,
+            ($payment['pendingOperation'] ?? null) === 'refund'                     => 'refund',
+            ($payment['lastOperationResult'] ?? null) === 'unknown'                 => 'unknown',
+            $state === 'held'                                                       => 'other',
+            default                                                                 => null,
+        };
     }
 
-    /** The comment of a status change: the state, the gateway, its transaction id and the payment. */
+    /**
+     * One note of the parts not written yet, each kind once for each value of it (the dispute's state, the amount refunded,
+     * why the payment is held): decide()'s answer, with each value kept among the notes only where its part is written.
+     *
+     * @param array $parts kind => [its value, its sentence]
+     */
+    private static function noteOnce(array $notes, array $parts, string $state): array
+    {
+        $sentences = [];
+
+        foreach ($parts as $kind => [$value, $sentence]) {
+            // 2.2.0 kept an open dispute as 'open', with no reason: the same dispute, its value taken up silently.
+            $told = ($notes[$kind] ?? null) === $value
+                || ($kind === 'dispute' && ($notes[$kind] ?? null) === 'open' && strncmp($value, 'open ', 5) === 0);
+
+            if (!$told) {
+                $sentences[] = $sentence;
+            }
+
+            $notes[$kind] = $value;
+        }
+
+        return $sentences === [] ? [null, null, $state, $notes, 'noted already'] : [null, implode(' ', $sentences), $state, $notes, ''];
+    }
+
+    /**
+     * The note of a dispute open or lost, and the value it is told once for: its state and its reason (a short hash of it,
+     * the notes' column being short; '-' for none, so a bare 'open' is 2.2.0's alone), so a reason given later is told too.
+     * The note names what the payment captured, and the dispute's reason where it is given. None for any other.
+     */
+    private static function disputeNote(array $payment): array
+    {
+        $status = $payment['dispute']['status'] ?? null;
+
+        if (!in_array($status, ['open', 'lost'], true)) {
+            return [];
+        }
+
+        $reason = self::told($payment['dispute']['reason'] ?? null);
+        $key    = $status === 'open' ? 'VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_OPEN' : 'VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_LOST';
+        $value  = $status . ' ' . ($reason !== '' ? substr(md5($reason), 0, 8) : '-');
+
+        return ['dispute' => [$value, vmText::sprintf($key, $payment['paymentId'], self::amountOf($payment['capturedAmount'] ?? null))
+            . ($reason !== '' ? ' ' . vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_REASON', $reason) : '')]];
+    }
+
+    /** The note of what was refunded, beside what was captured; none where no amount above zero is told in version 2's form. */
+    private static function refundNote(array $payment): array
+    {
+        $cents = self::centsOf($payment['refundedAmount'] ?? null);
+
+        if ($cents === null || $cents === '0') {
+            return [];
+        }
+
+        $amount = self::money($payment['refundedAmount']);
+
+        return ['refund' => [$amount, vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_REFUND', $amount, $payment['paymentId'],
+            self::amountOf($payment['capturedAmount'] ?? null))]];
+    }
+
+    /**
+     * The note of a payment held back for this reason (holdOf()'s), and the value it is told once for: the reason and what
+     * the payment captured ('-' for none), so a hold of an authorized payment that is captured while it holds is told
+     * again, with what was captured. The note names what it captured, or for an authorized payment held for review, what
+     * was authorized. None where it is not held.
+     */
+    private static function holdNote(array $payment, ?string $hold): array
+    {
+        if ($hold === null) {
+            return [];
+        }
+
+        $captured = $payment['capturedAmount'] ?? null;
+        $value    = $hold . ' ' . (self::centsOf($captured) !== null ? self::money($captured) : '-');
+
+        if ($hold === 'review' && ($payment['status'] ?? null) !== 'captured') {
+            return ['hold' => [$value, vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_HOLD_REVIEW_AUTHORIZED', $payment['paymentId'],
+                self::amountOf($payment['amount'] ?? null))]];
+        }
+
+        $key = ['review' => 'VMPAYMENT_PAYMENTHOOD_NOTE_HOLD_REVIEW', 'refund' => 'VMPAYMENT_PAYMENTHOOD_NOTE_HOLD_REFUND',
+            'unknown' => 'VMPAYMENT_PAYMENTHOOD_NOTE_HOLD_UNKNOWN', 'other' => 'VMPAYMENT_PAYMENTHOOD_NOTE_HOLD'][$hold];
+
+        return ['hold' => [$value, vmText::sprintf($key, $payment['paymentId'], self::amountOf($captured))]];
+    }
+
+    /** An amount as a note says it, "12.50 EUR"; where it is none in version 2's form, "not told". */
+    private static function amountOf($money): string
+    {
+        return self::centsOf($money) !== null ? self::money($money) : vmText::_('VMPAYMENT_PAYMENTHOOD_NOTE_NO_AMOUNT');
+    }
+
+    /** A text PaymentHood tells (a dispute's reason), in letters, digits, spaces and . , _ : - alone, 100 at most; '' for none. */
+    private static function told($text): string
+    {
+        return is_string($text) ? trim(substr((string) preg_replace('/[^A-Za-z0-9 .,_:-]/', '', $text), 0, 100)) : '';
+    }
+
+    /**
+     * The comment of a status change: the state, what was captured and refunded, the dispute with its reason, the gateway,
+     * its transaction id and the payment.
+     */
     private function statusComment(string $trigger, string $state, array $payment): string
     {
         $gateway       = is_string($payment['gateway']['type'] ?? null) ? $payment['gateway']['type'] : '';
         $transactionId = is_string($payment['gateway']['transactionId'] ?? null) ? $payment['gateway']['transactionId'] : '';
+        $captured      = self::centsOf($payment['capturedAmount'] ?? null) !== null ? self::money($payment['capturedAmount']) : '';
+        $refunded      = !in_array(self::centsOf($payment['refundedAmount'] ?? null), [null, '0'], true) ? self::money($payment['refundedAmount']) : '';
+        $dispute       = self::told($payment['dispute']['status'] ?? null);
+        $reason        = self::told($payment['dispute']['reason'] ?? null);
 
         return "Status changed by PaymentHood {$trigger}. State: {$state}."
+            . ($captured !== '' ? " Captured: {$captured}." : '')
+            . ($refunded !== '' ? " Refunded: {$refunded}." : '')
+            . ($dispute !== '' ? " Dispute: {$dispute}" . ($reason !== '' ? ", reason: {$reason}" : '') . '.' : '')
             . ($gateway !== '' ? " Gateway: {$gateway}." : '')
             . ($transactionId !== '' ? " TxID: {$transactionId}." : '')
             . ' PaymentID: ' . $payment['paymentId'] . '.';
@@ -2029,11 +2187,12 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
      *   'paid'                captured and ready to fulfil (no review hold, refund, open or lost dispute, or unknown outcome)
      *   'refunded'            captured, and refunded in full
      *   'dispute_lost'        captured, with a lost dispute
-     *   'dispute_open'        captured, with an open dispute
+     *   'dispute_open'        captured, with an open dispute (a part refunded beside it too)
      *   'partially_refunded'  captured, with a part refunded
+     *   'held'                captured, and held back otherwise (held for review, a refund on its way, an outcome a person
+     *                         checks, a refund that can't be weighed), which changes no status
      *   'failed', 'canceled', 'expired'  ended unpaid
-     *   'pending'             not paid yet (created, pending, authorized), or captured and held back (held for review, a
-     *                         refund on its way, an outcome a person checks), which changes nothing yet
+     *   'pending'             not paid yet (created, pending, authorized), which changes nothing yet
      *   'unknown'             a status this version does not know, or none: nothing is done with it
      * A refund is weighed against the captured amount alone, both in the order's currency and in the strict form of
      * version 2's money (centsOf()): one that is not tells nothing of the whole, and moves nothing.
@@ -2068,7 +2227,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 return 'partially_refunded';
             }
 
-            return ($payment['readyForFulfillment'] ?? false) === true ? 'paid' : 'pending';
+            return ($payment['readyForFulfillment'] ?? false) === true ? 'paid' : 'held';
         }
 
         return in_array($status, ['failed', 'canceled', 'expired'], true) ? $status : 'pending';
