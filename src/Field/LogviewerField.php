@@ -1,6 +1,6 @@
 <?php
 /**
- * Paymenthood Log Viewer Field
+ * PaymentHood Log Viewer Field
  * Renders: log file path with monospace styling
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt

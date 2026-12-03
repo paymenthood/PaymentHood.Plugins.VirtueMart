@@ -1,6 +1,6 @@
 <?php
 /**
- * Paymenthood Providers Overview Field
+ * PaymentHood Providers Overview Field
  * Renders: 5-column provider icon grid fetched from public API (cached 24h)
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
@@ -10,14 +10,14 @@ namespace PaymentHood\Plugin\Payment\Paymenthood\Field;
 
 defined('_JEXEC') or die;
 
+use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
-use Joomla\CMS\Http\HttpFactory;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 
 class ProvidersoverviewField extends FormField
 {
     protected $type = 'Providersoverview';
-
-    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
 
     // NOTE: getLabel() is intentionally NOT overridden — the field renders its
     // manifest label ("Supported Gateways") in the standard Joomla control-label
@@ -33,36 +33,50 @@ class ProvidersoverviewField extends FormField
 
     private function fetchProviders(): array
     {
-        $cacheFile = sys_get_temp_dir() . '/ph_providers_cache.json';
+        // Kept 24 hours, as JSON, in the site's own cache: never a file of the system's temp folder, which other sites of a
+        // shared server may share and write. Only a list that shows a logo is kept: one fetched while PaymentHood sent no
+        // icons showed an empty wall for a day. A cache that fails in any way leaves the page as it would be without one.
+        $cache = null;
 
-        // Use cached response if fresh (24h = 86400s)
-        if (is_file($cacheFile) && (time() - filemtime($cacheFile)) < 86400) {
-            $cached = json_decode((string) @file_get_contents($cacheFile), true);
-            if (is_array($cached) && count($cached) > 0) {
+        try {
+            $cache = Factory::getCache('plg_vmpayment_paymenthood', 'output');
+            $cache->setCaching(true);
+            $cache->setLifeTime(24 * 60);
+
+            $cached = $cache->get('providers_v2');
+            $cached = is_string($cached) ? json_decode($cached, true) : null;
+            if (is_array($cached) && $this->hasIcon($cached)) {
                 return $cached;
             }
+        } catch (\Throwable $e) {
+            $cache = null;
         }
 
         // Fetch from public API (no authentication required)
-        try {
-            $response = HttpFactory::getHttp()->get(
-                self::PAYMENT_APP_API_URL . '/api/apps/providers',
-                ['Accept' => 'application/json'],
-                10
-            );
+        $data = (new ApiClient('', '', [PaymentHelper::class, 'log']))->fetchProviders();
 
-            if ($response->code === 200) {
-                $data = json_decode($response->body, true);
-                if (is_array($data) && count($data) > 0) {
-                    @file_put_contents($cacheFile, json_encode($data));
-                    return $data;
-                }
+        if ($cache !== null && $this->hasIcon($data)) {
+            try {
+                $cache->store((string) json_encode($data, JSON_UNESCAPED_SLASHES), 'providers_v2');
+            } catch (\Throwable $e) {
+                // A cache that can't be written costs a fetch on the next page, nothing more.
             }
-        } catch (\Exception $e) {
-            // Fall through to empty state
         }
 
-        return [];
+        return $data;
+    }
+
+    /** Whether a list has a provider with a logo the wall can show: it shows a provider by its logo alone. */
+    private function hasIcon(array $providers): bool
+    {
+        foreach ($providers as $provider) {
+            if (is_array($provider) && ($this->isSafeIconUrl((string) ($provider['iconUri1'] ?? ''))
+                    || $this->isSafeIconUrl((string) ($provider['iconUri2'] ?? '')))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     // ── Grid HTML ────────────────────────────────────────────────────────────
@@ -71,11 +85,12 @@ class ProvidersoverviewField extends FormField
     {
         if (empty($providers)) {
             return '<div class="ph-providers-card">'
-                . '<p class="ph-providers-empty">No supported gateways are connected yet.</p>'
+                . '<p class="ph-providers-empty">The supported gateways can\'t be shown right now.</p>'
                 . '</div>';
         }
 
-        $tiles = '';
+        $tiles      = '';
+        $shownLogos = [];
         foreach ($providers as $provider) {
             if (!is_array($provider)) {
                 continue;
@@ -94,6 +109,12 @@ class ProvidersoverviewField extends FormField
             }
 
             $defaultSrc  = $iconUri1 !== '' ? $iconUri1 : $iconUri2;
+
+            // One logo per brand: a type whose logo another type showed is left out (Tap's two types share one).
+            if (isset($shownLogos[$defaultSrc])) {
+                continue;
+            }
+            $shownLogos[$defaultSrc] = true;
             $fallbackSrc = $iconUri1 !== '' ? $iconUri2 : '';
 
             $nameEsc        = htmlspecialchars($name,        ENT_QUOTES, 'UTF-8');
@@ -121,7 +142,7 @@ HTML;
 
         if ($tiles === '') {
             return '<div class="ph-providers-card">'
-                . '<p class="ph-providers-empty">No supported gateways are connected yet.</p>'
+                . '<p class="ph-providers-empty">The supported gateways can\'t be shown right now.</p>'
                 . '</div>';
         }
 

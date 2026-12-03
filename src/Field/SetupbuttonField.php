@@ -1,8 +1,9 @@
 <?php
 /**
- * Paymenthood Admin Setup Field
- * Renders: connect card (not connected) or the connected project with its gateway status cards.
- * Runs the admin's connect actions: Connect, the return from Paymenthood's console, Disconnect.
+ * PaymentHood Admin Setup Field
+ * Renders: connect card (not connected), the connected project with its gateway status cards, or, for a connection made
+ * before 2.2.0, the notice to connect again.
+ * Runs the admin's connect actions: Connect, the return from PaymentHood's console, Disconnect.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
@@ -13,13 +14,15 @@ defined('_JEXEC') or die;
 
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
-use Joomla\CMS\Http\HttpFactory;
+use Joomla\CMS\Language\Text;
 use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AdminTheme;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentTable;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
 
@@ -27,33 +30,12 @@ class SetupbuttonField extends FormField
 {
     protected $type = 'Setupbutton';
 
-    const PANEL_URL           = 'https://console.paymenthood.com';
-    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
-
     /** POST field that names the admin's action: 'connect' or 'disconnect' */
     const TASK_PARAM = 'paymenthood_task';
 
     public function getLabel(): string
     {
         return '';
-    }
-
-    /**
-     * Joomla sets this field up to show the settings, and also to check them when they are saved.
-     * A connection that an older version left among the settings is carried over to its new place
-     * right here (ConnectionStore::load()), before a Save can write the settings without it.
-     */
-    public function setup(\SimpleXMLElement $element, $value, $group = null)
-    {
-        $result = parent::setup($element, $value, $group);
-
-        try {
-            ConnectionStore::load();
-        } catch (\Throwable $e) {
-            // The settings must open and save whatever happens here; load() runs again at the next request.
-        }
-
-        return $result;
     }
 
     public function getInput(): string
@@ -72,15 +54,19 @@ class SetupbuttonField extends FormField
         // that differs between domains (e.g. localhost vs. an HTTPS tunnel have separate
         // cookies/sessions), which made the same plugin show "connected" on one URL and
         // "disconnected" on the other. The connection is no field of this form at all: its keys
-        // must not be printed into the page.
-        $connection = ConnectionStore::load();
+        // must not be printed into the page. Tokens of version 1 anywhere, in the connection or
+        // among the params of a version up to 2.0.13, are a connection to make again.
+        $stored     = ConnectionStore::read();
+        $connection = $stored['connection'];
 
         $html = $this->renderLocalhostWarning();
 
-        if ($connection === []) {
+        if ($connection === [] && $stored['legacy'] === []) {
             $html .= $this->renderDisconnectedCard($logoLight, $logoDark);
         } else {
-            $html .= $this->renderConnectedCard($logoLight, $logoDark, $connection);
+            $usable = $stored['legacy'] === [] && ConnectionStore::isV2($connection);
+            $html  .= $this->renderConnectedCard($logoLight, $logoDark,
+                $connection !== [] ? $connection : ConnectionStore::legacyConnection($stored['legacy']), $usable);
         }
 
         return $html;
@@ -96,7 +82,7 @@ class SetupbuttonField extends FormField
      * only here: Joomla shows this page to a logged-in administrator who may manage and edit
      * plugins and who opened this plugin for editing. So the admin's actions are handled from here:
      *
-     *   - POST paymenthood_task=connect     start a connect, then go to Paymenthood's console
+     *   - POST paymenthood_task=connect     start a connect, then go to PaymentHood's console
      *   - POST paymenthood_task=disconnect  remove the connection
      *   - GET  …&paymenthood_state=…        the console sent the browser back: complete the connect
      *
@@ -189,6 +175,9 @@ class SetupbuttonField extends FormField
             return '';
         }
 
+        $title = self::text('PLG_VMPAYMENT_PAYMENTHOOD_LOCALHOST_TITLE');
+        $text  = self::text('PLG_VMPAYMENT_PAYMENTHOOD_LOCALHOST_TEXT');
+
         // Self-contained (inline style + sized SVG) so the light-yellow design and
         // small icon render correctly even if the external CSS is cached or stale.
         return <<<HTML
@@ -213,9 +202,8 @@ class SetupbuttonField extends FormField
         <line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>
     </svg>
     <div>
-        <p id="ph-localhost-warn-title">Webhook delivery unavailable</p>
-        <p>Your store is running on a <strong>localhost / private network URL</strong>. Paymenthood payment webhooks cannot reach this address from outside your machine, so order statuses will not update automatically. Use a public domain or a tunnel (Cloudflare Tunnel, ngrok) before accepting live payments.</p>
-        <a href="https://github.com/paymenthood/paymenthood-docs/blob/main/CLOUDFLARE-TUNNEL-INSTRUCTIONS.md" target="_blank" rel="noopener noreferrer">Learn how to set up a Cloudflare Tunnel &rarr;</a>
+        <p id="ph-localhost-warn-title">{$title}</p>
+        <p>{$text}</p>
     </div>
 </div>
 HTML;
@@ -235,16 +223,16 @@ HTML;
 <div class="card mb-3 ph-card-disconnected ph-is-loading">
     <div class="card-header ph-card-disconnected-header d-flex align-items-center gap-3 fw-semibold p-3">
         <div class="ph-logo-wrap">
-            <img src="{$logoLightEsc}" class="ph-logo ph-logo--on-light" alt="Paymenthood" loading="eager" decoding="async">
+            <img src="{$logoLightEsc}" class="ph-logo ph-logo--on-light" alt="PaymentHood" loading="eager" decoding="async">
             <img src="{$logoDarkEsc}"  class="ph-logo ph-logo--on-dark"  alt="" aria-hidden="true" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-disconnected-title">Action required: connect your Paymenthood account</span>
+        <span class="ph-card-disconnected-title">Action required: connect your PaymentHood account</span>
     </div>
     <div class="card-body ph-card-disconnected-body p-3">
-        <p class="mb-3">This plugin is not connected yet. Click the button below to sign in to your Paymenthood account and choose the project this shop belongs to.</p>
+        <p class="mb-3">This plugin is not connected yet. Click the button below to sign in to your PaymentHood account and choose the project this shop belongs to.</p>
         <div class="ph-connect-actions"{$actionAttrs}>
             <button type="button" class="btn btn-primary" data-ph-task="connect">
-                &#128279;&nbsp;Connect to Paymenthood
+                &#128279;&nbsp;Connect to PaymentHood
             </button>
         </div>
     </div>
@@ -255,11 +243,14 @@ HTML;
     // ── Connected card (project, app ids, gateway status cards, actions) ─────
 
     /**
-     * @param array $connection The stored connection (ConnectionStore::load()). Only the project's
-     *                          name and the three ids are printed; the API keys are used on the
-     *                          server alone, to ask each app for its gateway state.
+     * @param array $connection The stored connection (ConnectionStore::load()), or what the settings name of a version
+     *                          up to 2.0.13's (ConnectionStore::legacyConnection()). Only the project's name and the three
+     *                          ids are printed; the keys are used on the server alone, to ask each app for its state.
+     * @param bool  $usable     Whether it is a connection of the merchant API version 2 and no tokens of version 1 are
+     *                          left anywhere. One that is not gets the notice to connect again in place of the gateway
+     *                          cards, and no call is made with its tokens.
      */
-    private function renderConnectedCard(string $logoLight, string $logoDark, array $connection): string
+    private function renderConnectedCard(string $logoLight, string $logoDark, array $connection, bool $usable): string
     {
         $logoLightEsc = htmlspecialchars($logoLight, ENT_QUOTES, 'UTF-8');
         $logoDarkEsc  = htmlspecialchars($logoDark,  ENT_QUOTES, 'UTF-8');
@@ -275,14 +266,52 @@ HTML;
         $liveAppIdEsc    = htmlspecialchars($liveAppId,    ENT_QUOTES, 'UTF-8');
         $sandboxAppIdEsc = htmlspecialchars($sandboxAppId, ENT_QUOTES, 'UTF-8');
 
-        $sandboxState = $this->getGatewayState($sandboxAppId, $connection['sandbox_token']);
-        $liveState    = $this->getGatewayState($liveAppId, $connection['live_token']);
+        if ($usable) {
+            $title   = 'Connected to project <strong>' . $projectNameEsc . '</strong>';
+            $notice  = '';
+            $cards   = '<div class="ph-gateway-apps">';
 
-        $sbCard   = $this->renderGatewayCard('sandbox', $sandboxAppId, $sandboxState);
-        $liveCard = $this->renderGatewayCard('live', $liveAppId, $liveState);
+            // A plugin table without a column this version binds and applies payments with keeps the method off the
+            // checkout until it has them: the admin is told how to add them.
+            $missing = PaymentTable::missingColumns();
+
+            if (is_array($missing) && $missing !== []) {
+                $notice .= '<div class="alert alert-danger ph-table-not-ready" role="alert">'
+                    . htmlspecialchars(Text::sprintf('PLG_VMPAYMENT_PAYMENTHOOD_TABLE_NOT_READY', implode(', ', $missing)), ENT_QUOTES, 'UTF-8')
+                    . '</div>';
+            }
+
+            // the shop's currency: an app's setup is complete once a gateway of it takes it, as the checkout asks
+            $currency = ConnectService::shopCurrency();
+
+            foreach (['sandbox' => $sandboxAppId, 'live' => $liveAppId] as $mode => $appId) {
+                $eventsSet = ($connection[$mode . '_events'] ?? '') === '1';
+                $cards    .= $this->renderGatewayCard($mode, $appId,
+                    $this->getGatewayState($appId, $connection[$mode . '_token'], $currency), $eventsSet, $currency);
+
+                // A step of the connect that failed stays in view until a connect redoes it: till then the app takes no
+                // payment, as it would hear of one only when the buyer comes back.
+                if (!$eventsSet) {
+                    $notice .= '<div class="alert alert-warning ph-events-not-set" role="alert">'
+                        . sprintf(self::text('PLG_VMPAYMENT_PAYMENTHOOD_EVENTS_NOT_SET'), self::text($mode === 'sandbox'
+                            ? 'PLG_VMPAYMENT_PAYMENTHOOD_SANDBOX' : 'PLG_VMPAYMENT_PAYMENTHOOD_LIVE'))
+                        . '</div>';
+                }
+            }
+
+            $cards  .= '</div>';
+            $connect = 'Connect to another project';
+        } else {
+            $title   = self::text('PLG_VMPAYMENT_PAYMENTHOOD_RECONNECT_TITLE');
+            $notice  = '<div class="alert alert-warning ph-reconnect" role="alert">'
+                . sprintf(self::text('PLG_VMPAYMENT_PAYMENTHOOD_RECONNECT_NOTICE'), '<strong>' . $projectNameEsc . '</strong>')
+                . '</div>';
+            $cards   = '';
+            $connect = self::text('PLG_VMPAYMENT_PAYMENTHOOD_RECONNECT_TITLE');
+        }
 
         $disconnectConfirm = htmlspecialchars(
-            'Disconnect this shop from Paymenthood? It takes no Paymenthood payments until it is connected again.',
+            'Disconnect this shop from PaymentHood? It takes no PaymentHood payments until it is connected again.',
             ENT_QUOTES,
             'UTF-8'
         );
@@ -291,12 +320,13 @@ HTML;
 <div class="card mb-3 ph-card-connected">
     <div class="card-header ph-card-connected-header d-flex align-items-center gap-3 fw-semibold p-3">
         <div class="ph-logo-wrap">
-            <img src="{$logoLightEsc}" class="ph-logo ph-logo--on-light" alt="Paymenthood" loading="eager" decoding="async">
+            <img src="{$logoLightEsc}" class="ph-logo ph-logo--on-light" alt="PaymentHood" loading="eager" decoding="async">
             <img src="{$logoDarkEsc}"  class="ph-logo ph-logo--on-dark"  alt="" aria-hidden="true" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-connected-title">Connected to project <strong>{$projectNameEsc}</strong></span>
+        <span class="ph-card-connected-title">{$title}</span>
     </div>
     <div class="card-body p-3">
+        {$notice}
         <dl class="ph-connection-details">
             <dt>Project ID</dt>
             <dd>{$projectIdEsc}</dd>
@@ -305,12 +335,9 @@ HTML;
             <dt>Sandbox app ID</dt>
             <dd>{$sandboxAppIdEsc}</dd>
         </dl>
-        <div class="ph-gateway-apps">
-            {$sbCard}
-            {$liveCard}
-        </div>
+        {$cards}
         <div class="ph-connect-actions"{$actionAttrs}>
-            <button type="button" class="btn btn-outline-primary" data-ph-task="connect">Connect to another project</button>
+            <button type="button" class="btn btn-outline-primary" data-ph-task="connect">{$connect}</button>
             <button type="button" class="btn btn-outline-danger" data-ph-task="disconnect" data-ph-confirm="{$disconnectConfirm}">Disconnect</button>
         </div>
     </div>
@@ -320,35 +347,68 @@ HTML;
 
     // ── Gateway state check via API ──────────────────────────────────────────
 
-    private function getGatewayState(string $appId, string $token): string
+    /**
+     * An app's state, for its card, as its key's own call finds it (GET /v2/apps/{appId}):
+     *   'inactive'      its project is unpaid or closed (isActive false, or a refusal coded appInactive)
+     *   'refused'       the key was refused (401): the shop connects again
+     *   'unknown'       PaymentHood did not answer, or answered otherwise (an answer that does not say whether the app is
+     *                   active among them): no state is shown as ready on it
+     *   'ready'         active, with a gateway: the console's anonymous list of the app's checkout methods names one
+     *   'incomplete'    active, with no gateway (an empty list; version 2's isSetupCompleted waits for a first captured
+     *                   payment too, so it is no sign of a gateway)
+     *   'disconnected'  no key of version 2, which is never sent anywhere
+     */
+    private function getGatewayState(string $appId, string $key, string $currency = ''): string
     {
-        if ($appId === '' || $token === '') {
+        if ($appId === '' || !ApiClient::isKey($key)) {
             return 'disconnected';
         }
 
         try {
-            $url      = self::PAYMENT_APP_API_URL . '/api/apps/' . urlencode($appId);
-            $response = HttpFactory::getHttp()->get($url, [
-                'Accept'        => 'application/json',
-                'Authorization' => 'Bearer ' . $token,
-            ], 6);
+            $api   = new ApiClient($appId, $key, [PaymentHelper::class, 'log']);
+            $reply = $api->getApp();
 
-            if ($response->code === 200) {
-                $data = json_decode($response->body, true);
-                if (is_array($data)) {
-                    return ($data['isConnectFirstGateway'] ?? false) ? 'ready' : 'incomplete';
-                }
+            if (ApiClient::isAppInactive($reply)) {
+                return 'inactive';
             }
-        } catch (\Exception $e) {
-            // fall through
-        }
 
-        return 'incomplete';
+            if ($reply['status'] === 401) {
+                return 'refused';
+            }
+
+            // An answer that does not say whether the app is active (an empty object, say) tells nothing: never ready.
+            if ($reply['status'] !== 200 || !is_array($reply['json']) || !is_bool($reply['json']['isActive'] ?? null)) {
+                return 'unknown';
+            }
+
+            if ($reply['json']['isActive'] === false) {
+                return 'inactive';
+            }
+
+            // The shop's currency known, the setup is complete once a gateway of the app takes it, as the checkout asks (the
+            // merchant API's list, with the app's key); else once the console's anonymous list names a checkout method of it.
+            if ($currency !== '') {
+                $profiles = $api->listProfiles($currency);
+
+                return $profiles === null ? 'unknown' : ($profiles !== [] ? 'ready' : 'incomplete');
+            }
+
+            $methods = $api->fetchCheckoutMethods();
+
+            return $methods === null ? 'unknown' : ($methods !== [] ? 'ready' : 'incomplete');
+        } catch (\Throwable $e) {
+            // The settings show whatever happens here, and nothing as ready.
+            return 'unknown';
+        }
     }
 
     // ── Individual gateway card ──────────────────────────────────────────────
 
-    private function renderGatewayCard(string $mode, string $appId, string $state): string
+    /**
+     * @param bool $eventsSet Whether the connect subscribed the app's shop to its events: a card of one it did not says
+     *                        so, beside the app's state
+     */
+    private function renderGatewayCard(string $mode, string $appId, string $state, bool $eventsSet, string $currency = ''): string
     {
         $isSandbox = ($mode === 'sandbox');
 
@@ -362,16 +422,28 @@ HTML;
             ? 'Test environment for trial transactions'
             : 'Production environment for real payments';
 
-        $statusLabel = match ($state) {
-            'ready'      => 'Gateway connected &amp; ready',
-            'incomplete' => 'Setup incomplete — add a gateway',
-            default      => 'Not connected',
-        };
+        // where no gateway takes the shop's currency, the card names it
+        $statusLabel = $state === 'incomplete' && $currency !== ''
+            ? htmlspecialchars(Text::sprintf('PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_NO_CURRENCY', $currency), ENT_QUOTES, 'UTF-8')
+            : self::text(match ($state) {
+            'ready'      => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_READY',
+            'incomplete' => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_INCOMPLETE',
+            'inactive'   => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_INACTIVE',
+            'refused'    => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_REFUSED',
+            'unknown'    => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_UNKNOWN',
+            default      => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAYS_NOT_CONNECTED',
+        });
 
-        $btnText = match ($state) {
-            'ready'      => 'Manage Gateways',
-            default      => 'Complete Setup',
-        };
+        $eventsLabel = $eventsSet || $state === 'disconnected'
+            ? ''
+            : '<div class="ph-gateway-card__status ph-gateway-card__events"><span class="ph-gateway-card__dot"></span><span>'
+                . self::text('PLG_VMPAYMENT_PAYMENTHOOD_EVENTS_STEP_FAILED') . '</span></div>';
+
+        $btnText = self::text(match ($state) {
+            'ready', 'unknown' => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAYS_MANAGE',
+            'inactive'         => 'PLG_VMPAYMENT_PAYMENTHOOD_OPEN_BILLING',
+            default            => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAYS_SETUP',
+        });
 
         $btnClass = match ($state) {
             'ready'      => 'btn btn-sm btn-primary ph-gateway-card__action',
@@ -379,8 +451,9 @@ HTML;
             default      => 'btn btn-sm btn-outline-secondary ph-gateway-card__action',
         };
 
-        if ($state !== 'disconnected' && $appId !== '') {
-            $btnUrl = htmlspecialchars(self::PANEL_URL . '/' . urlencode($appId) . '/gateways', ENT_QUOTES, 'UTF-8');
+        if ($state !== 'disconnected' && $state !== 'refused' && $appId !== '') {
+            $page   = $state === 'inactive' ? 'billing' : 'gateways';
+            $btnUrl = htmlspecialchars(ApiClient::CONSOLE_URL . '/apps/' . rawurlencode($appId) . '/' . $page, ENT_QUOTES, 'UTF-8');
             $action = '<a class="' . $btnClass . '" href="' . $btnUrl . '" target="_blank" rel="noopener noreferrer">' . $btnText . '</a>';
         } else {
             // No link of its own: connecting is the card's own action below, a POST with the form token.
@@ -402,9 +475,16 @@ HTML;
             <span class="ph-gateway-card__dot"></span>
             <span>{$statusLabel}</span>
         </div>
+        {$eventsLabel}
         {$action}
     </div>
 </div>
 HTML;
+    }
+
+    /** A language string, HTML-safe. */
+    private static function text(string $key): string
+    {
+        return htmlspecialchars(Text::_($key), ENT_QUOTES, 'UTF-8');
     }
 }

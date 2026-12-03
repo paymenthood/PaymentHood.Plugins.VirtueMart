@@ -271,3 +271,11 @@
     .ph-providers-card  { padding: 1rem; }
     .ph-providers-grid  { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
 }
+
+/* Brand logos are drawn for a light background, and PaymentHood sends no dark ones: in dark mode each shown logo sits on a
+   light chip, where it reads as its brand drew it. */
+[data-bs-theme="dark"] .ph-provider-item:not(.ph-is-loading),
+[data-ph-dark] .ph-provider-item:not(.ph-is-loading) {
+    background: #f8fafc;
+    border-radius: 10px;
+}

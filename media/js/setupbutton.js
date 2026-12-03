@@ -1,5 +1,5 @@
 /**
- * Paymenthood Admin Setup Button & Card Interactions
+ * PaymentHood Admin Setup Button & Card Interactions
  * Handles: connect / disconnect actions, dark-mode logo switching, responsive grid sync, SVG MIME fix
  */
 

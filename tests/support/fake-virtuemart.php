@@ -1,13 +1,13 @@
 <?php
-// Stand-ins for the parts of Joomla and VirtueMart that the plugin's pay step, its buyer's pages and its webhook touch,
-// for the plain-PHP checks in tests/webhook-order-check.php: Joomla's application (the site's secret, messages, the
-// response status, the redirect), the database (the plugin's row of #__extensions, where its connection is kept),
-// VirtueMart's request, orders, payment methods, cart and plugin table, the HTTP client, the log, and a webhook's
-// headers and body. No Joomla, no VirtueMart, no database server and no network.
+// Stand-ins for the parts of Joomla and VirtueMart that the plugin's pay step, its return page, its events, its connect and
+// its settings touch, for the plain-PHP checks in tests/webhook-order-check.php and tests/connect-check.php: Joomla's
+// application (the site's secret, messages, the response status, the redirect, the administrator's user, request, session
+// and document), the database (the plugin's row of #__extensions, where its connection is kept), VirtueMart's request,
+// orders, payment methods, cart and plugin table, the HTTP client, the log, and an event's headers and body. No Joomla, no
+// VirtueMart, no database server and no network.
 //
-// They do what the real ones do only as far as the plugin uses them. handlePaymentUserCancel is VirtueMart 4.4's: it
-// puts the order back to Pending. What VirtueMart's controller and Joomla do around the plugin's events is not
-// checked by them.
+// They do what the real ones do only as far as the plugin uses them. What VirtueMart's controller and Joomla do around the
+// plugin's events is not checked by them.
 
 namespace PaymenthoodChecks {
 
@@ -21,22 +21,56 @@ namespace PaymenthoodChecks {
     final class World
     {
         public const SITE_SECRET  = 'a0f1e2d3c4b5a69788796a5b4c3d2e1f';
+        public const SITE_ROOT    = 'https://shop.example/';
         public const METHOD_ID    = 3;
         public const OTHER_METHOD = 4;
 
+        public const PROJECT_ID             = '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6';
         public const LIVE_APP               = 'liveapp';
-        public const LIVE_KEY               = 'live.api.key';
+        public const LIVE_KEY               = 'ph_live_Lk7Qm2Xv9Rt4Wz8Bn3Cd6Fg1Hj5';
+        public const LIVE_SHOP              = '0b8e2c1d-7f6a-4e5b-9c3d-2a1b0c9d8e7f';
         public const LIVE_WEBHOOK_TOKEN     = '1111111111111111111111111111111111111111111111111111111111111111';
         public const LIVE_SIGNING_SECRET    = 'whsec_bGl2ZS1zaWduaW5nLXNlY3JldC1vZi10aGUtY2hlY2s=';
         public const SANDBOX_APP            = 'sandboxapp';
-        public const SANDBOX_KEY            = 'sandbox.api.key';
+        public const SANDBOX_KEY            = 'ph_sandbox_Sb4Kp8Wq2Ze6Ry1Tu9Io3Pa7Sd5';
+        public const SANDBOX_SHOP           = '9a7b6c5d-4e3f-4a2b-8c1d-0e9f8a7b6c5d';
         public const SANDBOX_WEBHOOK_TOKEN  = '2222222222222222222222222222222222222222222222222222222222222222';
         public const SANDBOX_SIGNING_SECRET = 'whsec_c2FuZGJveC1zaWduaW5nLXNlY3JldC1vZi10aGUtY2hlY2s=';
 
+        /** Tokens of the merchant API version 1, as a connect before 2.2.0 stored them. */
+        public const LIVE_V1_TOKEN    = 'live.v1.token';
+        public const SANDBOX_V1_TOKEN = 'sandbox.v1.token';
+
         public static string $siteSecret = self::SITE_SECRET;
 
-        /** The request's parameters, as vRequest reads them. */
+        /** What Uri::root() answers: the site's own idea of its address. */
+        public static string $siteRoot = self::SITE_ROOT;
+
+        /** The request's parameters, as vRequest reads them and as Joomla's input's GET has them. */
         public static array $query = [];
+
+        /** The request's POST parameters, as Joomla's input has them. */
+        public static array $post = [];
+
+        public static string $requestMethod = 'GET';
+
+        /** Whether the request carries Joomla's form token. */
+        public static bool $formTokenValid = false;
+
+        /** The Joomla application the request runs in: 'site' or 'administrator'. */
+        public static string $client = 'site';
+
+        /** The logged-in user (id, guest), or null. */
+        public static ?\stdClass $user = null;
+
+        /** Whether the user may manage and edit plugins. */
+        public static bool $userMayEditPlugins = false;
+
+        /** The user's session. */
+        public static array $session = [];
+
+        /** Whether the database takes writes (the connect's); without it a write fails the check. */
+        public static bool $databaseWritable = false;
 
         /** Whether the visitor is one of the shop's managers, whom vmError shows its first text. */
         public static bool $manager = false;
@@ -44,7 +78,7 @@ namespace PaymenthoodChecks {
         /** What getallheaders() returns. */
         public static array $allHeaders = [];
 
-        /** What php://input holds while a webhook runs. */
+        /** What php://input holds while an event runs. */
         public static string $body = '';
 
         /** The plugin's row of #__extensions. */
@@ -66,11 +100,13 @@ namespace PaymenthoodChecks {
 
         /** Every log line of all the checks so far: reset() keeps them. */
         public static array $allLogs = [];
+        /** The priority of each of $allLogs' lines, at its index. */
+        public static array $allLevels = [];
 
-        /** Every call the plugin made to Paymenthood. */
+        /** Every call the plugin made to Paymenthood: method, url, body, headers, timeout, options. */
         public static array $httpCalls = [];
 
-        /** @var callable|null fn(string $method, string $url, ?string $body): array{0: int, 1: string} */
+        /** @var callable|null fn(string $method, string $url, ?string $body, array $headers): array{0: int, 1: string} */
         public static $http = null;
 
         /** Every read of an order or of its number, by what read it. */
@@ -79,25 +115,97 @@ namespace PaymenthoodChecks {
         /** Every status VirtueMart was asked to give an order: [order id, status, comments]. */
         public static array $statusUpdates = [];
 
-        /** Every row the plugin stored in its table. */
+        /**
+         * @var array<int, array{order: int, comments: string}> VirtueMart's order histories, by the entry's id: they last
+         * across requests
+         */
+        public static array $histories = [];
+
+        /** Whether VirtueMart loses a history entry while it says the status was written (its own errors are swallowed). */
+        public static bool $failHistoryWrites = false;
+
+        /** Whether VirtueMart writes a history entry without its comment. */
+        public static bool $loseHistoryComments = false;
+
+        /** The payment method the lock of an order's row reads, where it changed after the order was read: null for none. */
+        public static ?int $lockedMethod = null;
+
+        /** The plugin table's columns as the database has them (the update script's, and the checkout's), null for no table. */
+        public static ?array $tableColumns = null;
+
+        /** The plugin table's columns of this version. */
+        public const TABLE_COLUMNS = ['id' => 'int unsigned', 'virtuemart_order_id' => 'int unsigned', 'order_number' => 'char(64)',
+            'virtuemart_paymentmethod_id' => 'mediumint unsigned', 'payment_name' => 'varchar(5000)', 'payment_order_total' => 'decimal(15,5)',
+            'payment_currency' => 'char(3)', 'email_currency' => 'char(3)', 'cost_per_transaction' => 'decimal(10,2)',
+            'cost_min_transaction' => 'decimal(10,2)', 'cost_percent_total' => 'decimal(10,2)', 'tax_id' => 'smallint',
+            'paymenthood_payment_id' => 'varchar(64)', 'paymenthood_app_id' => 'varchar(64)', 'paymenthood_transaction_id' => 'varchar(128)',
+            'paymenthood_payment_state' => 'varchar(32)', 'paymenthood_revision' => 'varchar(32)', 'paymenthood_notes' => 'varchar(255)',
+            'paymenthood_cart_emptied' => 'varchar(32)', 'paymenthood_fullresponse' => 'text'];
+
+        /** Every statement that changed a table's columns. */
+        public static array $alters = [];
+
+        /** Each read of the plugin's row of #__extensions (its connection) in this request. */
+        public static int $connectionReads = 0;
+
+        /** How many writes of the plugin's row of #__extensions succeed before the next ones fail: null for no limit. */
+        public static ?int $writesBeforeFailure = null;
+
+        /** The rows the database's last update changed. */
+        public static int $affectedRows = 0;
+
+        /** Every row the plugin stored in its table, and every update of one: what it wrote. */
         public static array $pluginWrites = [];
 
-        /** Every order handlePaymentUserCancel was called for. */
-        public static array $userCancels = [];
+        /** @var array<int, array> The plugin table's rows, by their id: they last across requests, as a table's do */
+        public static array $pluginRows = [];
+
+        /** Every lock of an order's row (SELECT ... FOR UPDATE), by the order's id, and the transactions around them. */
+        public static array $locks = [];
+        public static array $transactions = [];
+
+        /** Joomla's Live Site ($live_site in configuration.php). */
+        public static string $liveSite = '';
+
+        /** Failures to stand in for: a status VirtueMart does not write, a row the plugin table loses, a connection not read. */
+        public static bool $failStatusUpdates = false;
+        public static bool $failRowWrites = false;
+        public static bool $failConnectionRead = false;
+
+        /** Every stylesheet and script a page was given. */
+        public static array $assets = [];
 
         public static bool $cartEmptied = false;
         public static bool $cartSaved = false;
 
-        /** A shop connected to a project, in sandbox mode, with no order yet. */
+        /** A shop connected to a project (merchant API version 2), in sandbox mode, with no order yet. */
         public static function reset(): void
         {
-            self::$siteSecret = self::SITE_SECRET;
-            self::$row        = (object) [
+            self::$siteSecret         = self::SITE_SECRET;
+            self::$siteRoot           = self::SITE_ROOT;
+            self::$client             = 'site';
+            self::$user               = null;
+            self::$userMayEditPlugins = false;
+            self::$session            = [];
+            self::$databaseWritable   = false;
+            self::$row                = (object) [
                 'extension_id' => 42,
                 'params'       => '{"sandbox":"1"}',
                 'custom_data'  => json_encode(self::connection()),
             ];
-            self::$orders     = [];
+            self::$orders             = [];
+            self::$pluginRows         = [];
+            self::$histories           = [];
+            self::$tableColumns        = self::TABLE_COLUMNS;
+            self::$alters              = [];
+            self::$liveSite            = '';
+            self::$failStatusUpdates   = false;
+            self::$failRowWrites       = false;
+            self::$failHistoryWrites   = false;
+            self::$loseHistoryComments = false;
+            self::$lockedMethod        = null;
+            self::$failConnectionRead  = false;
+            self::$writesBeforeFailure = null;
             self::$methods    = [
                 self::METHOD_ID    => self::method(),
                 self::OTHER_METHOD => (object) ['virtuemart_paymentmethod_id' => self::OTHER_METHOD, 'payment_element' => 'standard'],
@@ -111,21 +219,27 @@ namespace PaymenthoodChecks {
         /** The next request: what the plugin did and was asked starts over, the shop's data stays. */
         public static function request(array $query = []): void
         {
-            self::$query         = $query;
-            self::$manager       = false;
-            self::$allHeaders    = [];
-            self::$body          = '';
-            self::$messages      = [];
-            self::$headers       = [];
-            self::$redirect      = null;
-            self::$logs          = [];
-            self::$httpCalls     = [];
-            self::$orderReads    = [];
-            self::$statusUpdates = [];
-            self::$pluginWrites  = [];
-            self::$userCancels   = [];
-            self::$cartEmptied   = false;
-            self::$cartSaved     = false;
+            self::$query          = $query;
+            self::$post           = [];
+            self::$requestMethod  = 'GET';
+            self::$formTokenValid = false;
+            self::$manager        = false;
+            self::$allHeaders     = [];
+            self::$body           = '';
+            self::$messages       = [];
+            self::$headers        = [];
+            self::$redirect       = null;
+            self::$logs           = [];
+            self::$httpCalls      = [];
+            self::$orderReads     = [];
+            self::$statusUpdates  = [];
+            self::$pluginWrites   = [];
+            self::$locks          = [];
+            self::$transactions    = [];
+            self::$assets          = [];
+            self::$cartEmptied     = false;
+            self::$cartSaved       = false;
+            self::$connectionReads = 0;
 
             foreach (array_keys($_SERVER) as $name) {
                 if (strpos($name, 'HTTP_') === 0 || strpos($name, 'REDIRECT_HTTP_') === 0) {
@@ -136,20 +250,28 @@ namespace PaymenthoodChecks {
             http_response_code(200);
         }
 
-        /** The connection as ConnectionStore keeps it, its signing secrets left out where $signed is false. */
-        public static function connection(bool $signed = true): array
+        /**
+         * The connection as ConnectionStore keeps it: a connect's of the merchant API version 2, or, where $v2 is false,
+         * one a connect before 2.2.0 stored, with version 1's tokens and no shop ids.
+         */
+        public static function connection(bool $v2 = true): array
         {
             return [
-                'project_id'                     => '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6',
+                'project_id'                     => self::PROJECT_ID,
                 'project_name'                   => 'Check shop',
+                'site_url'                       => $v2 ? self::SITE_ROOT : '',
                 'live_app_id'                    => self::LIVE_APP,
-                'live_token'                     => self::LIVE_KEY,
+                'live_token'                     => $v2 ? self::LIVE_KEY : self::LIVE_V1_TOKEN,
+                'live_shop_id'                   => $v2 ? self::LIVE_SHOP : '',
                 'live_webhook_secret'            => self::LIVE_WEBHOOK_TOKEN,
-                'live_webhook_signing_secret'    => $signed ? self::LIVE_SIGNING_SECRET : '',
+                'live_webhook_signing_secret'    => self::LIVE_SIGNING_SECRET,
+                'live_events'                    => $v2 ? '1' : '',
                 'sandbox_app_id'                 => self::SANDBOX_APP,
-                'sandbox_token'                  => self::SANDBOX_KEY,
+                'sandbox_token'                  => $v2 ? self::SANDBOX_KEY : self::SANDBOX_V1_TOKEN,
+                'sandbox_shop_id'                => $v2 ? self::SANDBOX_SHOP : '',
                 'sandbox_webhook_secret'         => self::SANDBOX_WEBHOOK_TOKEN,
-                'sandbox_webhook_signing_secret' => $signed ? self::SANDBOX_SIGNING_SECRET : '',
+                'sandbox_webhook_signing_secret' => self::SANDBOX_SIGNING_SECRET,
+                'sandbox_events'                 => $v2 ? '1' : '',
             ];
         }
 
@@ -196,15 +318,51 @@ namespace PaymenthoodChecks {
             ];
         }
 
-        /** VirtueMart's getOrder() of an order: its details, the bill-to one being the order with its address. */
+        /**
+         * VirtueMart's getOrder() of an order: its details, the bill-to one being the order with its address. Of an id that
+         * is no order, the details are empty, as VirtueMart's are.
+         */
         public static function orderArray(int $id): array
         {
+            if (!isset(self::$orders[$id])) {
+                return ['details' => [], 'items' => [], 'history' => [], 'calc_rules' => []];
+            }
+
             $orderBT = clone self::$orders[$id];
 
             return ['details' => ['BT' => $orderBT, 'ST' => clone $orderBT], 'items' => [], 'history' => [], 'calc_rules' => []];
         }
 
-        /** Run $run with php://input holding $body, as a webhook's request has it. */
+        /**
+         * Bind a payment to the order on a row of the plugin table, as the pay step does, owed $owed EUR, with the state, the
+         * revision and the notes an apply wrote ('' for none yet).
+         */
+        public static function recordPayment(int $orderId, string $paymentId, string $appId, string $state = '', float $owed = 12.5,
+            string $revision = '', string $notes = ''): void
+        {
+            $id = count(self::$pluginRows) + 1;
+
+            self::$pluginRows[$id] = [
+                'id'                        => $id,
+                'virtuemart_order_id'       => $orderId,
+                'paymenthood_payment_id'    => $paymentId,
+                'paymenthood_app_id'        => $appId,
+                'paymenthood_payment_state' => $state,
+                'paymenthood_revision'      => $revision,
+                'paymenthood_notes'         => $notes,
+                'paymenthood_cart_emptied'  => '',
+                'payment_order_total'       => $owed,
+                'payment_currency'          => 'EUR',
+            ];
+        }
+
+        /** Whether a transaction is open: one started, and not committed or rolled back yet. */
+        public static function inTransaction(): bool
+        {
+            return end(self::$transactions) === 'start';
+        }
+
+        /** Run $run with php://input holding $body, as an event's request has it. */
         public static function withBody(string $body, callable $run)
         {
             self::$body = $body;
@@ -220,17 +378,22 @@ namespace PaymenthoodChecks {
 
         public static function text(string $key): string
         {
+            if (self::$texts === []) {
+                self::$texts = parse_ini_file(__DIR__ . '/../../language/en-GB/plg_vmpayment_paymenthood.ini', false, INI_SCANNER_RAW) ?: [];
+            }
+
             return self::$texts[$key] ?? $key;
         }
 
-        public static function log(string $line): void
+        public static function log(string $line, int $priority = 64): void
         {
-            self::$logs[]    = $line;
-            self::$allLogs[] = $line;
+            self::$logs[]      = $line;
+            self::$allLogs[]   = $line;
+            self::$allLevels[] = $priority;
         }
     }
 
-    /** php://input of a webhook's request; any other php:// stream does not open while it stands in. */
+    /** php://input of an event's request; any other php:// stream does not open while it stands in. */
     final class PhpInput
     {
         public $context;
@@ -264,6 +427,10 @@ namespace PaymenthoodChecks {
     {
         public function get($name, $default = null)
         {
+            if ($name === 'live_site') {
+                return World::$liveSite;
+            }
+
             return $name === 'secret' ? World::$siteSecret : $default;
         }
 
@@ -284,6 +451,137 @@ namespace PaymenthoodChecks {
         {
             World::$redirect = (string) $url;
         }
+
+        public function isClient($identifier): bool
+        {
+            return $identifier === World::$client;
+        }
+
+        public function getIdentity()
+        {
+            return World::$user === null ? null : new FakeUser(World::$user);
+        }
+
+        public function getInput(): FakeInput
+        {
+            return new FakeInput();
+        }
+
+        public function getSession(): FakeSession
+        {
+            return new FakeSession();
+        }
+
+        public function getDocument(): FakeDocument
+        {
+            return new FakeDocument();
+        }
+    }
+
+    final class FakeUser
+    {
+        public $id;
+        public $guest;
+
+        public function __construct(\stdClass $user)
+        {
+            $this->id    = $user->id ?? 0;
+            $this->guest = $user->guest ?? true;
+        }
+
+        public function authorise($action, $assetname = null): bool
+        {
+            return World::$userMayEditPlugins;
+        }
+    }
+
+    final class FakeInput
+    {
+        public FakeInputSource $post;
+        public FakeInputSource $get;
+
+        public function __construct()
+        {
+            $this->post = new FakeInputSource(World::$post);
+            $this->get  = new FakeInputSource(World::$query);
+        }
+
+        public function getMethod(): string
+        {
+            return World::$requestMethod;
+        }
+    }
+
+    final class FakeInputSource
+    {
+        private array $values;
+
+        public function __construct(array $values)
+        {
+            $this->values = $values;
+        }
+
+        public function get($name, $default = null, $filter = 'cmd')
+        {
+            return array_key_exists($name, $this->values) ? $this->values[$name] : $default;
+        }
+    }
+
+    final class FakeSession
+    {
+        public function get($name, $default = null)
+        {
+            return World::$session[$name] ?? $default;
+        }
+
+        public function set($name, $value)
+        {
+            World::$session[$name] = $value;
+
+            return $value;
+        }
+
+        public function remove($name): void
+        {
+            unset(World::$session[$name]);
+        }
+    }
+
+    final class FakeDocument
+    {
+        public function addStyleSheet($url, $options = [], $attributes = [])
+        {
+            World::$assets[] = (string) $url;
+
+            return $this;
+        }
+
+        public function addScript($url, $options = [], $attributes = [])
+        {
+            World::$assets[] = (string) $url;
+
+            return $this;
+        }
+
+        public function addStyleDeclaration($content, $type = 'text/css')
+        {
+            return $this;
+        }
+
+        public function addScriptDeclaration($content, $type = 'text/javascript')
+        {
+            return $this;
+        }
+
+        public function getWebAssetManager(): self
+        {
+            return $this;
+        }
+
+        public function addInlineScript(...$arguments): self
+        {
+            return $this;
+        }
     }
 
     final class FakeQuery
@@ -291,6 +589,7 @@ namespace PaymenthoodChecks {
         public string $type = '';
         public array $columns = [];
         public string $table = '';
+        public array $sets = [];
         public array $wheres = [];
 
         public function select($columns): self
@@ -318,6 +617,8 @@ namespace PaymenthoodChecks {
 
         public function set($set): self
         {
+            $this->sets[] = (string) $set;
+
             return $this;
         }
 
@@ -327,14 +628,28 @@ namespace PaymenthoodChecks {
 
             return $this;
         }
+
+        public function order($columns): self
+        {
+            return $this;
+        }
+
+        public function setLimit($limit = 0, $offset = 0): self
+        {
+            return $this;
+        }
     }
 
     /**
-     * The plugin's row of #__extensions, and the order query of the pay step (loadVmOrder). These checks never write:
-     * a write fails them.
+     * The plugin's row of #__extensions, the plugin's payment table, the order query of the pay step (loadVmOrder) and
+     * the lock of an order's row. A write of the plugin's row of #__extensions changes it only where the check allows
+     * writes (World::$databaseWritable, the connect's); anywhere else it fails the check. The payment table takes the
+     * plugin's updates of its rows, unless the check has it lose them (World::$failRowWrites).
      */
     final class FakeDatabase
     {
+        public const PAYMENT_TABLE = '`#__virtuemart_payment_plg_paymenthood`';
+
         /** @var FakeQuery|string|null */
         private $query = null;
 
@@ -360,12 +675,48 @@ namespace PaymenthoodChecks {
             return $this;
         }
 
+        public function transactionStart($asSavepoint = false): void
+        {
+            World::$transactions[] = 'start';
+        }
+
+        public function transactionCommit($toSavepoint = false): void
+        {
+            World::$transactions[] = 'commit';
+        }
+
+        public function transactionRollback($toSavepoint = false): void
+        {
+            World::$transactions[] = 'rollback';
+        }
+
         public function loadAssoc(): ?array
         {
             $query = $this->query;
 
+            // the lock of an order's row: its status, its payment method, its total and its payment currency as they are
+            if (is_string($query) && preg_match('/\ASELECT `order_status`, `virtuemart_paymentmethod_id`, `order_total`, `payment_currency_id`'
+                . ' FROM `#__virtuemart_orders` WHERE `virtuemart_order_id` = (\d+) FOR UPDATE\z/', $query, $match) === 1) {
+                World::$locks[] = (int) $match[1];
+                $order          = World::$orders[(int) $match[1]] ?? null;
+
+                return $order === null ? null : ['order_status' => $order->order_status,
+                    'virtuemart_paymentmethod_id' => (string) (World::$lockedMethod ?? $order->virtuemart_paymentmethod_id),
+                    'order_total' => number_format((float) $order->order_total, 5, '.', ''), 'payment_currency_id' => (string) $order->payment_currency_id];
+            }
+
+            if ($query instanceof FakeQuery && $query->table === self::PAYMENT_TABLE) {
+                return $this->latestPaymentRow($query);
+            }
+
             if (!$query instanceof FakeQuery || !$this->isForThePluginRow($query)) {
                 return null;
+            }
+
+            World::$connectionReads++;
+
+            if (World::$failConnectionRead) {
+                throw new \RuntimeException('The database went away.');
             }
 
             $row = [];
@@ -379,12 +730,72 @@ namespace PaymenthoodChecks {
 
         public function loadResult()
         {
+            $query = $this->query;
+
+            // the id of an order's latest history entry
+            if (is_string($query) && preg_match('/\ASELECT MAX\(`virtuemart_order_history_id`\) FROM `#__virtuemart_order_histories`'
+                . ' WHERE `virtuemart_order_id` = (\d+)\z/', $query, $match) === 1) {
+                $ids = array_keys(array_filter(World::$histories, static function (array $entry) use ($match): bool {
+                    return $entry['order'] === (int) $match[1];
+                }));
+
+                return $ids === [] ? null : (string) max($ids);
+            }
+
             $row = $this->loadAssoc();
 
             return $row === null ? null : (array_values($row)[0] ?? null);
         }
 
-        /** loadVmOrder()'s query: the order with its bill-to address, country and currency. */
+        /** The comments of an order's history entries after one, as the note's read-back asks for them. */
+        public function loadColumn(): array
+        {
+            $query = $this->query;
+
+            if (!is_string($query) || preg_match('/\ASELECT `comments` FROM `#__virtuemart_order_histories` WHERE `virtuemart_order_id` = (\d+)'
+                . ' AND `virtuemart_order_history_id` > (\d+)\z/', $query, $match) !== 1) {
+                throw new \LogicException('A read the stand-in does not answer: ' . print_r($query, true));
+            }
+
+            $comments = [];
+            foreach (World::$histories as $id => $entry) {
+                if ($entry['order'] === (int) $match[1] && $id > (int) $match[2]) {
+                    $comments[] = $entry['comments'];
+                }
+            }
+
+            return $comments;
+        }
+
+        /** The rows the last update changed. */
+        public function getAffectedRows(): int
+        {
+            return World::$affectedRows;
+        }
+
+        // ── The update script's reads and writes of the plugin table's columns ──
+
+        public function replacePrefix($sql, $prefix = '#__'): string
+        {
+            return str_replace($prefix, 'jos_', (string) $sql);
+        }
+
+        public function getTableList(): array
+        {
+            return World::$tableColumns === null ? ['jos_extensions', 'jos_virtuemart_orders']
+                : ['jos_extensions', 'jos_virtuemart_orders', 'jos_virtuemart_payment_plg_paymenthood'];
+        }
+
+        public function getTableColumns($table, $typeOnly = true): array
+        {
+            if ($table !== '#__virtuemart_payment_plg_paymenthood' || World::$tableColumns === null) {
+                throw new \RuntimeException('No such table: ' . $table);
+            }
+
+            return World::$tableColumns;
+        }
+
+        /** loadVmOrder()'s query: the order with its bill-to address. */
         public function loadObject()
         {
             $query = $this->query;
@@ -397,22 +808,114 @@ namespace PaymenthoodChecks {
             $order = World::$orders[(int) $match[1]] ?? null;
 
             return $order === null ? null : (object) ((array) $order + [
-                'first_name'    => 'Ada',
-                'last_name'     => 'Buyer',
-                'email'         => 'ada@example.com',
-                'phone_1'       => '',
-                'address_1'     => '1 Check Street',
-                'zip'           => '1000',
-                'city'          => 'Checktown',
-                'country_code'  => 'NL',
-                'country_name'  => 'Netherlands',
-                'currency_code' => 'EUR',
+                'first_name' => 'Ada',
+                'last_name'  => 'Buyer',
+                'email'      => 'ada@example.com',
+                'phone_1'    => '',
             ]);
         }
 
         public function execute(): bool
         {
-            throw new \LogicException('A check wrote to the database: ' . print_r($this->query, true));
+            $query = $this->query;
+
+            if ($query instanceof FakeQuery && $query->type === 'update' && $query->table === self::PAYMENT_TABLE) {
+                return $this->updatePaymentRow($query);
+            }
+
+            // a column added to the plugin table, unless the check has the table refuse its writes
+            if (is_string($query) && World::$tableColumns !== null
+                && preg_match('/\AALTER TABLE `#__virtuemart_payment_plg_paymenthood` ADD `(\w+)` (\S+)\z/', $query, $match) === 1) {
+                if (World::$failRowWrites) {
+                    throw new \RuntimeException('ALTER command denied to user for table jos_virtuemart_payment_plg_paymenthood');
+                }
+
+                World::$alters[]                = $query;
+                World::$tableColumns[$match[1]] = $match[2];
+
+                return true;
+            }
+
+            if (!World::$databaseWritable || !$query instanceof FakeQuery || $query->type !== 'update' || !$this->isForThePluginRow($query)) {
+                throw new \LogicException('A check wrote to the database: ' . print_r($query, true));
+            }
+
+            if (World::$writesBeforeFailure !== null && World::$writesBeforeFailure-- <= 0) {
+                throw new \RuntimeException('The database went away.');
+            }
+
+            foreach ($query->sets as $set) {
+                World::$row->{self::column($set)} = self::value($set);
+            }
+
+            return true;
+        }
+
+        /** The plugin table's latest row of the order the query names, which names a payment. */
+        private function latestPaymentRow(FakeQuery $query): ?array
+        {
+            $where = implode(' AND ', $query->wheres);
+
+            if (preg_match('/`virtuemart_order_id` = (\d+)/', $where, $match) !== 1 || strpos($where, "`paymenthood_payment_id` <> ''") === false) {
+                throw new \LogicException('A read of the payment table the stand-in does not answer: ' . $where);
+            }
+
+            $found = null;
+            foreach (World::$pluginRows as $row) {
+                if ((int) $row['virtuemart_order_id'] === (int) $match[1] && (string) ($row['paymenthood_payment_id'] ?? '') !== '') {
+                    $found = $row;
+                }
+            }
+
+            return $found;
+        }
+
+        /** An update of a row by its id; or of its cart's emptying, only where none is recorded yet (its claim). */
+        private function updatePaymentRow(FakeQuery $query): bool
+        {
+            $where = implode(' AND ', $query->wheres);
+            $claim = " AND (`paymenthood_cart_emptied` IS NULL OR `paymenthood_cart_emptied` = '')";
+
+            if (preg_match('/\A`id` = (\d+)(' . preg_quote($claim, '/') . ')?\z/', $where, $match) !== 1 || !isset(World::$pluginRows[(int) $match[1]])) {
+                throw new \LogicException('An update of the payment table the stand-in does not take: ' . $where);
+            }
+
+            World::$affectedRows = 0;
+
+            if (World::$failRowWrites) {
+                return false;
+            }
+
+            if (isset($match[2]) && (string) (World::$pluginRows[(int) $match[1]]['paymenthood_cart_emptied'] ?? '') !== '') {
+                return true;
+            }
+
+            $values = [];
+            foreach ($query->sets as $set) {
+                $values[self::column($set)] = self::value($set);
+            }
+
+            World::$pluginRows[(int) $match[1]] = $values + World::$pluginRows[(int) $match[1]];
+            World::$pluginWrites[] = $values;
+            World::$affectedRows = 1;
+
+            return true;
+        }
+
+        private static function column(string $set): string
+        {
+            if (preg_match("/\\A`(\\w+)` = '(.*)'\\z/s", $set, $match) !== 1) {
+                throw new \LogicException('A write the stand-in does not read: ' . $set);
+            }
+
+            return $match[1];
+        }
+
+        private static function value(string $set): string
+        {
+            preg_match("/\\A`(\\w+)` = '(.*)'\\z/s", $set, $match);
+
+            return str_replace("''", "'", $match[2]);
         }
 
         private function isForThePluginRow(FakeQuery $query): bool
@@ -426,32 +929,53 @@ namespace PaymenthoodChecks {
         }
     }
 
+    /** Joomla's HTTP client: each call is recorded with its headers, its timeout and the client's options. */
     final class FakeHttp
     {
+        private array $options;
+
+        public function __construct(array $options)
+        {
+            $this->options = $options;
+        }
+
         public function get($url, $headers = [], $timeout = null)
         {
-            return $this->call('GET', $url, null);
+            return $this->call('GET', $url, null, $headers, $timeout);
         }
 
         public function post($url, $data, $headers = [], $timeout = null)
         {
-            return $this->call('POST', $url, $data);
+            return $this->call('POST', $url, $data, $headers, $timeout);
+        }
+
+        public function put($url, $data, $headers = [], $timeout = null)
+        {
+            return $this->call('PUT', $url, $data, $headers, $timeout);
         }
 
         public function patch($url, $data, $headers = [], $timeout = null)
         {
-            return $this->call('PATCH', $url, $data);
+            return $this->call('PATCH', $url, $data, $headers, $timeout);
         }
 
-        private function call(string $method, string $url, $body)
+        private function call(string $method, string $url, $body, $headers, $timeout)
         {
-            World::$httpCalls[] = ['method' => $method, 'url' => $url, 'body' => $body];
+            World::$httpCalls[] = [
+                'method'  => $method,
+                'url'     => $url,
+                'body'    => $body,
+                'headers' => (array) $headers,
+                'timeout' => $timeout,
+                'options' => $this->options,
+                'locked'  => World::inTransaction(),
+            ];
 
             if (World::$http === null) {
                 throw new \RuntimeException('There is no network in the checks.');
             }
 
-            [$code, $answer] = (World::$http)($method, $url, $body);
+            [$code, $answer] = (World::$http)($method, $url, $body, (array) $headers);
 
             return (object) ['code' => $code, 'body' => $answer, 'headers' => []];
         }
@@ -487,16 +1011,100 @@ namespace Joomla\CMS {
         {
             return new FakeDatabase();
         }
+
+        public static function getDocument()
+        {
+            return new \PaymenthoodChecks\FakeDocument();
+        }
+
+        /** Joomla's language: the plugin's en-GB file stands in for every one it loads. */
+        public static function getLanguage()
+        {
+            return new class {
+                public function load($extension = 'joomla', $basePath = '', $lang = null, $reload = false, $default = true): bool
+                {
+                    return true;
+                }
+            };
+        }
     }
 }
 
 namespace Joomla\CMS\Uri {
 
+    use PaymenthoodChecks\World;
+
     class Uri
     {
         public static function root($pathonly = false, $path = null)
         {
-            return $pathonly ? '' : 'https://shop.example/';
+            return $pathonly ? '' : World::$siteRoot;
+        }
+
+        public static function base($pathonly = false)
+        {
+            return $pathonly ? '/administrator' : World::$siteRoot . 'administrator/';
+        }
+    }
+}
+
+namespace Joomla\CMS\Router {
+
+    class Route
+    {
+        public static function _($url, $xhtml = true, $tls = 0, $absolute = false)
+        {
+            return '/administrator/' . $url;
+        }
+    }
+}
+
+namespace Joomla\CMS\Session {
+
+    use PaymenthoodChecks\World;
+
+    class Session
+    {
+        public static function checkToken($method = 'post')
+        {
+            return World::$formTokenValid;
+        }
+
+        public static function getFormToken($forceNew = false)
+        {
+            return 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
+        }
+    }
+}
+
+namespace Joomla\CMS\Form {
+
+    /** Joomla's form field, as far as the plugin's fields use it: they render themselves. */
+    abstract class FormField
+    {
+        protected $type;
+
+        public function __construct($form = null)
+        {
+        }
+    }
+}
+
+namespace Joomla\CMS\Language {
+
+    use PaymenthoodChecks\World;
+
+    /** Joomla's text, from the plugin's en-GB file. */
+    class Text
+    {
+        public static function _($string, $jsSafe = false, $interpretBackSlashes = true, $script = false)
+        {
+            return World::text((string) $string);
+        }
+
+        public static function sprintf($string, ...$arguments)
+        {
+            return vsprintf(World::text((string) $string), $arguments);
         }
     }
 }
@@ -519,7 +1127,7 @@ namespace Joomla\CMS\Log {
 
         public static function add($entry, $priority = self::INFO, $category = '', $date = null, array $context = []): void
         {
-            World::log((string) $entry);
+            World::log((string) $entry, (int) $priority);
         }
     }
 }
@@ -528,9 +1136,9 @@ namespace Joomla\CMS\Http {
 
     class HttpFactory
     {
-        public static function getHttp(...$arguments)
+        public static function getHttp($options = [], $adapters = null)
         {
-            return new \PaymenthoodChecks\FakeHttp();
+            return new \PaymenthoodChecks\FakeHttp(is_array($options) ? $options : []);
         }
     }
 }
@@ -580,6 +1188,11 @@ namespace {
         public static function _($key)
         {
             return World::text((string) $key);
+        }
+
+        public static function sprintf($key, ...$arguments)
+        {
+            return vsprintf(World::text((string) $key), $arguments);
         }
     }
 
@@ -656,12 +1269,24 @@ namespace {
             return World::$orders[(int) $virtuemart_order_id]->order_number ?? null;
         }
 
+        /** VirtueMart's: the status and a history entry with the comments, the buyer told where customer_notified is 1. */
         public function updateStatusForOneOrder($virtuemart_order_id, $inputOrder, $useTriggers = true)
         {
             $inputOrder = (array) $inputOrder;
 
-            World::$statusUpdates[] = [(int) $virtuemart_order_id, $inputOrder['order_status'], $inputOrder['comments'] ?? ''];
+            if (World::$failStatusUpdates) {
+                return false;
+            }
+
+            World::$statusUpdates[] = [(int) $virtuemart_order_id, $inputOrder['order_status'], $inputOrder['comments'] ?? '',
+                (int) ($inputOrder['customer_notified'] ?? 0)];
             World::$orders[(int) $virtuemart_order_id]->order_status = $inputOrder['order_status'];
+
+            // its history entry, which VirtueMart writes and does not check, its line breaks as <br />
+            if (!World::$failHistoryWrites) {
+                World::$histories[count(World::$histories) + 1] = ['order' => (int) $virtuemart_order_id,
+                    'comments' => World::$loseHistoryComments ? '' : nl2br((string) ($inputOrder['comments'] ?? ''))];
+            }
 
             return true;
         }
@@ -690,16 +1315,20 @@ namespace {
 
     class shopFunctions
     {
+        /** What a currency's id reads as: the vendor's currency, EUR, unless a check sets another, or none (''). */
+        public static string $code = 'EUR';
+
         public static function getCurrencyByID($id, $fld = 'currency_name')
         {
-            return 'EUR';
+            return self::$code;
         }
     }
 
-    /** VirtueMart's base of a payment plugin, as far as the plugin's pay step, buyer's pages and webhook use it. */
+    /** VirtueMart's base of a payment plugin, as far as the plugin's pay step, return page, events and list use it. */
     class vmPSPlugin
     {
         public $_name = 'paymenthood';
+        public $_tablename = '#__virtuemart_payment_plg_paymenthood';
         public $_currentMethod = null;
         public $_loggable = false;
         public $tableFields = [];
@@ -744,9 +1373,15 @@ namespace {
             return $method !== null && $method->payment_element === $this->_name;
         }
 
+        /** VirtueMart's: a new row of the plugin table, unless the check has the table lose it (its errors are swallowed). */
         protected function storePSPluginInternalData($values, $primaryKey = 0, $preload = false)
         {
             World::$pluginWrites[] = $values;
+
+            if (!World::$failRowWrites) {
+                $id                     = count(World::$pluginRows) + 1;
+                World::$pluginRows[$id] = ['id' => $id] + $values;
+            }
 
             return $values;
         }
@@ -756,19 +1391,26 @@ namespace {
             return (string) ($plugin->payment_name ?? '');
         }
 
-        /** VirtueMart 4.4's, the call noted: the order back to Pending, with VirtueMart's comment. It removes no order. */
-        function handlePaymentUserCancel($virtuemart_order_id)
+        /** VirtueMart's list of the cart's payment methods: each of this plugin's that its conditions let through. */
+        public function displayListFE($cart, $selected, &$htmlIn)
         {
-            if ($virtuemart_order_id) {
-                World::$userCancels[] = (int) $virtuemart_order_id;
+            $listed = false;
 
-                $modelOrder = VmModel::getModel('orders');
-                $order['order_status']        = 'P';
-                $order['virtuemart_order_id'] = $virtuemart_order_id;
-                $order['customer_notified']   = 0;
-                $order['comments']            = vmText::_('COM_VIRTUEMART_PAYMENT_CANCELLED_BY_SHOPPER') . ' ' . $this->_name;
-                $modelOrder->updateStatusForOneOrder($virtuemart_order_id, $order, true);
+            foreach (World::$methods as $method) {
+                if ($method->payment_element !== $this->_name || !$this->checkConditions($cart, clone $method, [])) {
+                    continue;
+                }
+
+                $htmlIn[] = $this->renderPluginName(clone $method);
+                $listed   = true;
             }
+
+            return $listed;
+        }
+
+        protected function checkConditions($cart, $method, $cart_prices)
+        {
+            return true;
         }
 
         static function getAmountInCurrency($amount, $currencyId)

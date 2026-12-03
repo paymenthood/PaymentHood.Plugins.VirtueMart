@@ -1,6 +1,6 @@
 <?php
 /**
- * Paymenthood Payment Helper
+ * PaymentHood Payment Helper
  * Shared utilities — webhook token validation, URL helpers, logging.
  * NOTE: Order status sync is handled directly in paymenthood.php (syncVmOrderStatus)
  *       because it depends on plugin params and VirtueMart tables.
@@ -17,9 +17,6 @@ use Joomla\CMS\Log\Log;
 
 class PaymentHelper
 {
-    /** Terminal payment states (will not change further) */
-    const TERMINAL_STATES = ['captured', 'failed', 'disputed', 'refunded'];
-
     /** Joomla log category of every line this plugin writes */
     const LOG_CATEGORY = 'plg_vmpayment_paymenthood';
 
@@ -61,18 +58,6 @@ class PaymentHelper
     }
 
     /**
-     * Generate RFC 4122 v4 UUID
-     */
-    public static function generateUuid(): string
-    {
-        $data    = random_bytes(16);
-        $data[6] = chr(ord($data[6]) & 0x0f | 0x40);
-        $data[8] = chr(ord($data[8]) & 0x3f | 0x80);
-
-        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
-    }
-
-    /**
      * Validate webhook Bearer token using constant-time comparison
      */
     public static function validateWebhookToken(string $storedSecret, string $receivedToken): bool
@@ -82,6 +67,37 @@ class PaymentHelper
         }
 
         return hash_equals($storedSecret, $receivedToken);
+    }
+
+    /**
+     * A text with every secret of a form the plugin knows cut out: a key of the merchant API version 2, a signing secret,
+     * a Bearer token, a buyer's proof and a checkout session's link. The last guard of the log and of the payment the
+     * plugin table keeps: a value that came back in a refusal's detail, a transport error or an answer is never kept whole.
+     */
+    public static function scrub(string $text): string
+    {
+        return (string) preg_replace(
+            [
+                '/\bph_(live|sandbox)_[A-Za-z0-9_\-]+/',
+                '/\bwhsec_[A-Za-z0-9+\/=_\-]+/',
+                '/\b(Bearer)\s+[^\s"\'<>,;]+/i',
+                '/(' . preg_quote(BuyerLinkProof::PARAM, '/') . '=)[^&\s"\'<>#]*/i',
+                '#(\\\\?/sessions\\\\?/)[^\s"\'<>?&\#/\\\\]+#',
+            ],
+            ['ph_$1_[removed]', 'whsec_[removed]', '$1 [removed]', '$1[removed]', '$1[removed]'],
+            $text
+        );
+    }
+
+    /**
+     * A telephone number in E.164 (+ and up to 15 digits), the one form PaymentHood keeps; null for any other. VirtueMart
+     * keeps it as the buyer typed it, so spaces, dots, dashes and brackets are dropped first.
+     */
+    public static function e164(string $phone): ?string
+    {
+        $phone = (string) preg_replace('/[\s.()\-]/', '', $phone);
+
+        return preg_match('/\A\+[1-9][0-9]{1,14}\z/', $phone) === 1 ? $phone : null;
     }
 
     /**
@@ -100,16 +116,6 @@ class PaymentHelper
     }
 
     /**
-     * Build Paymenthood console deep-link URL
-     */
-    public static function buildConsoleLinkUrl(string $appId, string $paymentId): string
-    {
-        return 'https://console.paymenthood.com/' . urlencode($appId)
-            . '/payments/detail?appId=' . urlencode($appId)
-            . '&paymentId=' . urlencode($paymentId);
-    }
-
-    /**
      * Write one structured event line to the plugin log, through Joomla's logger.
      * Line: date/time, priority, then "[stage] message".
      * See INTEGRATION_GUIDE.md Section 21 (Logging & Observability Standard).
@@ -121,8 +127,9 @@ class PaymentHelper
     {
         $stageTag = $stage !== '' ? '[' . $stage . '] ' : '';
 
-        // One event, one line: a value that came in with a request cannot start a line of its own.
-        $line = $stageTag . str_replace(["\r", "\n"], ' ', $message);
+        // One event, one line: a value that came in with a request cannot start a line of its own. No secret of a known
+        // form, whatever line quotes it.
+        $line = $stageTag . self::scrub(str_replace(["\r", "\n"], ' ', $message));
 
         try {
             self::registerLogger();
@@ -235,21 +242,5 @@ class PaymentHelper
         }
 
         return implode(' ', $frames);
-    }
-
-    /**
-     * Mask a secret/token for safe logging: first 4 + last 4 chars + length.
-     * Never write full tokens, webhook secrets, or authorization codes to the log.
-     */
-    public static function mask(string $s): string
-    {
-        $len = strlen($s);
-        if ($len === 0) {
-            return '(empty)';
-        }
-        if ($len <= 8) {
-            return str_repeat('*', $len);
-        }
-        return substr($s, 0, 4) . '...' . substr($s, -4) . " (len={$len})";
     }
 }

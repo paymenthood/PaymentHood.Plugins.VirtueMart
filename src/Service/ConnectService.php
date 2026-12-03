@@ -1,19 +1,23 @@
 <?php
 /**
- * Paymenthood Connect Service
+ * PaymentHood Connect Service
  *
- * Connects the shop to the Paymenthood project its admin chooses on Paymenthood's console, and
+ * Connects the shop to the PaymentHood project its admin chooses on PaymentHood's console, and
  * disconnects it. A project is one live app and one sandbox app; the shop is connected to exactly one.
  *
  *   start()      An admin pressed Connect. A state and a secret (the code verifier) are made and kept
- *                in the admin's session as the pending connect; the browser goes to the console with
- *                the return address and the secret's hash (the code challenge).
+ *                in the admin's session as the pending connect, with the site's address as this
+ *                request of the admin's has it; the browser goes to the console with the return
+ *                address, the secret's hash (the code challenge) and the merchant API whose keys the
+ *                shop takes (version 2).
  *   complete()   The console sent the browser back with a project id and a one-minute code. The
- *                pending connect is checked and used up, the code and the secret are traded for the
- *                project's two apps, and the answer is stored whole or not at all.
+ *                pending connect is checked and used up, the code and the secret are traded for a key
+ *                of each of the project's two apps' shops, and the answer is stored whole or not at
+ *                all. Then each shop is subscribed to its payment events, at the shop's events address:
+ *                an app whose subscription failed takes no payment until a connect sets it.
  *   disconnect() An admin pressed Disconnect. The stored connection is removed.
  *
- * Paymenthood gives keys only to the party that shows the secret behind the challenge a code was
+ * PaymentHood gives keys only to the party that shows the secret behind the challenge a code was
  * made for, so a code that was not made for this shop's own pending connect connects nothing.
  *
  * Every entry checks for itself that it runs in the administrator, for a logged-in user who may
@@ -28,18 +32,21 @@ namespace PaymentHood\Plugin\Payment\Paymenthood\Service;
 defined('_JEXEC') or die;
 
 use Joomla\CMS\Factory;
+use Joomla\CMS\Language\Text;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 
 class ConnectService
 {
-    const PANEL_URL           = 'https://console.paymenthood.com';
-    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
-    const PAYMENT_API_URL     = 'https://merchant-api.paymenthood.com';
-
     /** Query parameter of the return address that carries the pending connect's state */
     const STATE_PARAM = 'paymenthood_state';
+
+    /**
+     * Query parameter that marks VirtueMart's notify address as this plugin's events address. VirtueMart sends a notify to
+     * every payment plugin; one without it is another plugin's.
+     */
+    const EVENTS_PARAM = 'paymenthood_events';
 
     /** Where the pending connect is kept in the admin's session */
     const SESSION_KEY = 'plg_vmpayment_paymenthood_pending_connect';
@@ -49,7 +56,7 @@ class ConnectService
 
     /**
      * Start a connect. Call it only for an admin's own request to connect: a POST with Joomla's form
-     * token, which is checked here (and is not what goes to Paymenthood: the state is made here).
+     * token, which is checked here (and is not what goes to PaymentHood: the state is made here).
      *
      * @return array ['redirect' => the console address to send the browser to, '' when refused;
      *                'messages' => [['type' => Joomla message type, 'text' => HTML-safe text], ...]]
@@ -79,7 +86,7 @@ class ConnectService
                 PaymentHelper::log('Connect not started: the administrator is not served over https', 'warning', 'connect.start');
                 return self::result(
                     'error',
-                    'Paymenthood can be connected only when the shop\'s administrator is opened over https:// '
+                    'PaymentHood can be connected only when the shop\'s administrator is opened over https:// '
                     . '(http:// is accepted on localhost and 127.0.0.1 alone). Behind a proxy or a tunnel, '
                     . 'set Joomla\'s "Force HTTPS" so that the site knows its https:// address.'
                 );
@@ -90,7 +97,9 @@ class ConnectService
             $codeChallenge = self::base64Url(hash('sha256', $codeVerifier, true));
 
             // The pending connect: one at a time, so a new start replaces an older one. It stays on
-            // the server, in the session of the admin who started it.
+            // the server, in the session of the admin who started it. With it, the site's address as
+            // this request has it (a POST of an admin who may edit plugins, with Joomla's form token):
+            // the connect fixes it, where Joomla has no https:// Live Site, never the callback's host.
             $app    = Factory::getApplication();
             $userId = (int) $app->getIdentity()->id;
 
@@ -99,14 +108,21 @@ class ConnectService
                 'codeVerifier' => $codeVerifier,
                 'userId'       => $userId,
                 'created'      => time(),
+                'siteUrl'      => rtrim(Uri::root(), '/') . '/',
             ]));
 
             PaymentHelper::log('Connect started | user=' . $userId, 'info', 'connect.start');
 
+            // The shop's currency: where no gateway of the project's sandbox app takes it, the connect adds the Test provider
+            // in it, so a test order works at once in any currency, as in USD.
+            $currency = self::shopCurrency();
+
             return [
-                'redirect' => self::PANEL_URL . '/connect'
+                'redirect' => ApiClient::CONSOLE_URL . '/connect'
                     . '?returnUrl=' . rawurlencode($returnUrl . '&' . self::STATE_PARAM . '=' . $state)
-                    . '&codeChallenge=' . $codeChallenge,
+                    . '&codeChallenge=' . $codeChallenge
+                    . ($currency !== '' ? '&currency=' . $currency : '')
+                    . '&apiVersion=' . ApiClient::API_VERSION,
                 'messages' => [],
             ];
         } catch (\Throwable $e) {
@@ -123,7 +139,7 @@ class ConnectService
      *   2. a pending connect of this session, started by this user, not older than 15 minutes;
      *   3. the state of the address equals the pending connect's state;
      *   4. the project id is a GUID and the authorization code is not empty.
-     * Then the pending connect is used up, and only after that Paymenthood is called.
+     * Then the pending connect is used up, and only after that PaymentHood is called.
      *
      * @param string $state             The paymenthood_state of the address
      * @param string $projectId         The projectId the console added
@@ -171,26 +187,27 @@ class ConnectService
             if ($cancelled) {
                 $this->clearPending();
                 PaymentHelper::log('Connect cancelled on the console | user=' . $userId, 'info', 'connect.callback');
-                return self::result('notice', 'Connecting to Paymenthood was cancelled. Nothing was changed.');
+                return self::result('notice', 'Connecting to PaymentHood was cancelled. Nothing was changed.');
             }
 
             // 4. The project id and the authorization code.
             if (!self::isGuid($projectId) || !self::isToken($authorizationCode)) {
                 $this->clearPending();
                 PaymentHelper::log('Connect callback refused: no valid project id or code | user=' . $userId, 'warning', 'connect.callback');
-                return self::result('error', 'Paymenthood\'s answer was incomplete. Nothing was changed. Press Connect to try again.');
+                return self::result('error', 'PaymentHood\'s answer was incomplete. Nothing was changed. Press Connect to try again.');
             }
 
             // Use the pending connect up before the server is called.
             $codeVerifier = $pending['codeVerifier'];
+            $siteUrl      = $pending['siteUrl'];
             $this->clearPending();
 
-            $client = new ApiClient(self::PAYMENT_APP_API_URL, self::PAYMENT_API_URL, '', '', [PaymentHelper::class, 'log']);
+            $client = new ApiClient('', '', [PaymentHelper::class, 'log']);
             $answer = $client->createConnection($projectId, $authorizationCode, $codeVerifier);
 
             if ($answer['code'] !== 200) {
                 PaymentHelper::log(
-                    sprintf('Connect refused by Paymenthood - nothing stored | projectId=%s http=%d', $projectId, $answer['code']),
+                    sprintf('Connect refused by PaymentHood - nothing stored | projectId=%s http=%d', $projectId, $answer['code']),
                     'warning',
                     'connect.exchange'
                 );
@@ -201,13 +218,20 @@ class ConnectService
 
             if ($connection === null) {
                 PaymentHelper::log('Connect answer incomplete - nothing stored | projectId=' . $projectId, 'error', 'connect.exchange');
-                return self::result('error', 'Paymenthood\'s answer was not understood. Nothing was changed. Press Connect to try again.');
+                return self::result('error', 'PaymentHood\'s answer was not understood. Nothing was changed. Press Connect to try again.');
             }
 
-            // The Bearer token each app's webhooks will carry: a new one at every connect, so none is
+            // The Bearer token each shop's events will carry: a new one at every connect, so none is
             // carried over from the project that was connected before.
             $connection['live_webhook_secret']    = bin2hex(random_bytes(32));
             $connection['sandbox_webhook_secret'] = bin2hex(random_bytes(32));
+
+            // The site's address as the admin's request that started the connect had it, fixed now: where Joomla has no
+            // https:// Live Site, the buyer's return address and the events address are made of it, never of the host a
+            // buyer's request names (siteUrl()). The events are not subscribed yet.
+            $connection['site_url']       = $siteUrl;
+            $connection['live_events']    = '';
+            $connection['sandbox_events'] = '';
 
             // All together and only now, in place of whatever was connected before.
             $previous = ConnectionStore::load();
@@ -230,6 +254,67 @@ class ConnectService
                 'connect.done'
             );
 
+            // Subscribe each app's shop to its payment events, with the shop's own key: the events address and the
+            // Bearer token its events carry. The connection is stored by now. A subscription that failed is a step the
+            // admin redoes by connecting again: kept with the connection, so the settings go on saying so, and the app
+            // takes no payment until then (a payment whose events never reach the shop changes its order only if the
+            // buyer comes back).
+            // Only to an https:// address of the site's own: PaymentHood refuses any other, so none is asked for.
+            $siteUrl   = self::siteUrl($connection);
+            $eventsUrl = $siteUrl !== '' ? self::eventsUrl($siteUrl) : '';
+            $errors    = [];
+
+            if ($eventsUrl === '') {
+                PaymentHelper::log('Events not subscribed: ' . self::whyNoSiteUrl($connection), 'warning', 'connect.events');
+            }
+
+            foreach (['sandbox', 'live'] as $mode) {
+                $ok = false;
+
+                if ($eventsUrl !== '') {
+                    try {
+                        $api   = new ApiClient($connection[$mode . '_app_id'], $connection[$mode . '_token'], [PaymentHelper::class, 'log']);
+                        $reply = $api->setEventSubscription($connection[$mode . '_shop_id'], $eventsUrl, $connection[$mode . '_webhook_secret']);
+                        $ok    = $reply['status'] === 200;
+                    } catch (\Throwable $e) {
+                        self::logFailure('connect.events', 'Event subscription failed unexpectedly', $e);
+                    }
+
+                    PaymentHelper::log(
+                        'Events subscribed | env=' . $mode . ' url=' . $eventsUrl . ' ok=' . ($ok ? 1 : 0),
+                        $ok ? 'info' : 'warning',
+                        'connect.events'
+                    );
+                }
+
+                $connection[$mode . '_events'] = $ok ? '1' : '';
+
+                if (!$ok) {
+                    // The likeliest cause where the site knows no https:// address of its own: PaymentHood refuses any other.
+                    $https = $eventsUrl !== ''
+                        ? ''
+                        : ' ' . Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_EVENTS_HTTPS');
+
+                    $errors[] = [
+                        'type' => 'error',
+                        'text' => htmlspecialchars(Text::sprintf('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_EVENTS_FAILED', self::modeName($mode)) . $https,
+                            ENT_QUOTES, 'UTF-8'),
+                    ];
+                }
+            }
+
+            if (($connection['live_events'] === '1' || $connection['sandbox_events'] === '1') && !ConnectionStore::save($connection)) {
+                // The connection stays as first stored, both steps failed: no app takes a payment until a connect.
+                PaymentHelper::log('Events subscribed, but not recorded with the connection | projectId=' . $connection['project_id'], 'error', 'connect.events');
+
+                return self::result('error', htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_NOT_SAVED_WHOLE'), ENT_QUOTES, 'UTF-8'));
+            }
+
+            // A subscription that failed is told as the error it is, and no success beside it.
+            if ($errors !== []) {
+                return ['redirect' => '', 'messages' => $errors];
+            }
+
             // The admin is told what the connect did to a connection that was there before.
             $text = 'Connected to project "' . htmlspecialchars(self::projectLabel($connection), ENT_QUOTES, 'UTF-8') . '".';
 
@@ -240,47 +325,18 @@ class ConnectService
                     . htmlspecialchars(self::projectLabel($previous), ENT_QUOTES, 'UTF-8') . '".';
             }
 
-            $messages = [['type' => 'message', 'text' => $text]];
-
-            // Register the webhook Bearer token with each app, with the app's own key. The connection
-            // is stored by now: whatever goes wrong here is a warning beside it, never "not connected".
-            foreach (['sandbox', 'live'] as $mode) {
-                try {
-                    $api = new ApiClient(
-                        self::PAYMENT_APP_API_URL,
-                        self::PAYMENT_API_URL,
-                        $connection[$mode . '_app_id'],
-                        $connection[$mode . '_token'],
-                        [PaymentHelper::class, 'log']
-                    );
-                    $ok = $api->registerWebhookSecret($connection[$mode . '_webhook_secret']);
-                } catch (\Throwable $e) {
-                    self::logFailure('connect.webhook', 'Webhook registration failed unexpectedly', $e);
-                    $ok = false;
-                }
-
-                PaymentHelper::log('Webhook secret registered | env=' . $mode . ' ok=' . ($ok ? 1 : 0), $ok ? 'info' : 'warning', 'connect.webhook');
-
-                if (!$ok) {
-                    $messages[] = [
-                        'type' => 'warning',
-                        'text' => 'The webhook of the ' . $mode . ' app could not be registered, so its payments are confirmed only '
-                            . 'when the buyer returns to the shop. Press "Connect to another project" and choose the same project to try again.',
-                    ];
-                }
-            }
-
-            return ['redirect' => '', 'messages' => $messages];
+            return self::result('message', $text);
         } catch (\Throwable $e) {
             $this->clearPending();
             self::logFailure('connect.error', 'Connect failed unexpectedly', $e);
-            return self::result('error', 'Connecting failed unexpectedly. See the Paymenthood log for details.');
+            return self::result('error', 'Connecting failed unexpectedly. See the PaymentHood log for details.');
         }
     }
 
     /**
-     * Disconnect the shop: remove the stored project, both app ids, both API keys and all webhook
-     * secrets. Call it only for an admin's own request: a POST with Joomla's form token, checked here.
+     * Disconnect the shop: remove the stored project, both app ids, both keys, both shop ids and all
+     * the events' secrets. Call it only for an admin's own request: a POST with Joomla's form token,
+     * checked here.
      *
      * @return array As start(), with 'redirect' always ''
      */
@@ -296,6 +352,27 @@ class ConnectService
             $userId  = (int) Factory::getApplication()->getIdentity()->id;
             $current = ConnectionStore::load();
 
+            // End both shops' event subscriptions while their keys are still here, so PaymentHood stops posting events
+            // the shop no longer takes. Best effort: a disconnect never fails on it.
+            foreach (['sandbox', 'live'] as $mode) {
+                $key    = (string) ($current[$mode . '_token'] ?? '');
+                $shopId = (string) ($current[$mode . '_shop_id'] ?? '');
+
+                if (!ApiClient::isKey($key) || $shopId === '') {
+                    continue;
+                }
+
+                try {
+                    $reply = (new ApiClient($current[$mode . '_app_id'], $key, [PaymentHelper::class, 'log']))->setEventSubscription($shopId, null, '');
+                    $ok    = $reply['status'] === 200;
+                } catch (\Throwable $e) {
+                    self::logFailure('connect.disconnect', 'Ending the event subscription failed unexpectedly', $e);
+                    $ok = false;
+                }
+
+                PaymentHelper::log('Events ended | env=' . $mode . ' ok=' . ($ok ? 1 : 0), $ok ? 'info' : 'warning', 'connect.disconnect');
+            }
+
             // A connect that is still waiting for the console must not bring a connection back.
             $this->clearPending();
 
@@ -310,10 +387,10 @@ class ConnectService
                 'connect.disconnect'
             );
 
-            return self::result('message', 'Disconnected from Paymenthood. The shop takes no Paymenthood payments until it is connected again.');
+            return self::result('message', 'Disconnected from PaymentHood. The shop takes no PaymentHood payments until it is connected again.');
         } catch (\Throwable $e) {
             self::logFailure('connect.disconnect', 'Disconnect failed unexpectedly', $e);
-            return self::result('error', 'Disconnecting failed unexpectedly. See the Paymenthood log for details.');
+            return self::result('error', 'Disconnecting failed unexpectedly. See the PaymentHood log for details.');
         }
     }
 
@@ -334,6 +411,71 @@ class ConnectService
         return $extensionId > 0
             ? 'index.php?option=com_plugins&view=plugin&layout=edit&extension_id=' . $extensionId
             : '';
+    }
+
+    /**
+     * The address PaymentHood posts the shop's events to, for both apps: VirtueMart's notify task, which goes to every
+     * payment plugin, marked as this plugin's (EVENTS_PARAM). It names no order and no payment method: an event names its
+     * payment, and the payment its order.
+     *
+     * @param string $siteUrl The site's public address (siteUrl())
+     */
+    public static function eventsUrl(string $siteUrl): string
+    {
+        return $siteUrl . 'index.php?option=com_virtuemart&view=vmplg&task=notify&tmpl=component&' . self::EVENTS_PARAM . '=1';
+    }
+
+    /**
+     * The site's public address (its root, with a trailing slash) for an address a buyer or PaymentHood is given: Joomla's
+     * Live Site where it is an https:// address, else the one the connect fixed (the site's address as the admin's request
+     * that started the connect had it) where that is one. Never the host a request names, which a visitor chooses. ''
+     * where neither is (whyNoSiteUrl() says why): no payment starts, and no shop is subscribed to its events.
+     */
+    public static function siteUrl(array $connection): string
+    {
+        $liveSite = self::liveSite();
+
+        if ($liveSite !== '') {
+            return $liveSite;
+        }
+
+        $fixed = (string) ($connection['site_url'] ?? '');
+
+        return self::isHttpsUrl($fixed) ? rtrim($fixed, '/') . '/' : '';
+    }
+
+    /** Why siteUrl() is '', for the log. */
+    public static function whyNoSiteUrl(array $connection): string
+    {
+        $fixed = (string) ($connection['site_url'] ?? '');
+
+        return ($fixed === ''
+            ? 'the site\'s public address is not known (Joomla has no https:// Live Site, and no connect fixed one)'
+            : 'the site\'s address the connect fixed, ' . $fixed . ', is no https:// address, and Joomla has no https:// Live Site')
+            . ': set Joomla\'s Live Site to the site\'s https:// address, or Force HTTPS, and connect again';
+    }
+
+    /**
+     * Joomla's Live Site ($live_site in configuration.php), with a trailing slash, where it is an https:// address with a
+     * host; '' where it is not set, or is not one.
+     */
+    private static function liveSite(): string
+    {
+        $liveSite = trim((string) Factory::getApplication()->get('live_site', ''));
+
+        return self::isHttpsUrl($liveSite) ? rtrim($liveSite, '/') . '/' : '';
+    }
+
+    /** Whether an address is an absolute https:// one, with a host. */
+    private static function isHttpsUrl(string $url): bool
+    {
+        return strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https' && (string) parse_url($url, PHP_URL_HOST) !== '';
+    }
+
+    /** An app's kind, as the settings name it. */
+    private static function modeName(string $mode): string
+    {
+        return Text::_($mode === 'sandbox' ? 'PLG_VMPAYMENT_PAYMENTHOOD_SANDBOX' : 'PLG_VMPAYMENT_PAYMENTHOOD_LIVE');
     }
 
     // ── Who may run this ─────────────────────────────────────────────────────
@@ -372,7 +514,7 @@ class ConnectService
     // ── The pending connect ──────────────────────────────────────────────────
 
     /**
-     * The pending connect of this session (state, codeVerifier, userId, created), or null.
+     * The pending connect of this session (state, codeVerifier, userId, created, siteUrl), or null.
      */
     private function readPending(): ?array
     {
@@ -388,7 +530,9 @@ class ConnectService
             || !is_string($pending['state'] ?? null) || $pending['state'] === ''
             || !is_string($pending['codeVerifier'] ?? null) || $pending['codeVerifier'] === ''
             || !is_int($pending['userId'] ?? null)
-            || !is_int($pending['created'] ?? null)) {
+            || !is_int($pending['created'] ?? null)
+            || !is_string($pending['siteUrl'] ?? null) || !in_array(strtolower((string) parse_url($pending['siteUrl'], PHP_URL_SCHEME)), ['http', 'https'], true)
+            || (string) parse_url($pending['siteUrl'], PHP_URL_HOST) === '') {
             return null;
         }
 
@@ -403,9 +547,12 @@ class ConnectService
     // ── The answer of POST /api/projects/{projectId}/connections ─────────────
 
     /**
-     * The connection an answer holds, in ConnectionStore's keys (without the webhook Bearer tokens),
+     * The connection an answer holds, in ConnectionStore's keys (without the events' Bearer tokens),
      * or null unless the answer is whole: the project that was asked for, and exactly one live app
-     * and one sandbox app, each with an app id and an API key.
+     * and one sandbox app, of two ids, each with its id, its shop's id, its shop's key of the merchant API
+     * version 2 (ph_live_... for the live app, ph_sandbox_... for the sandbox app) and the secret its
+     * shop's events are signed with. An answer of version 1's tokens is no whole answer: the shop
+     * makes no call with one.
      */
     private static function readAnswer($data, string $projectId): ?array
     {
@@ -438,27 +585,34 @@ class ConnectService
 
             $prefix        = $app['isSandbox'] ? 'sandbox_' : 'live_';
             $appId         = $app['appId'] ?? null;
-            $token         = $app['authorizationCode'] ?? null;
-            $signingSecret = $app['webhookSigningSecret'] ?? '';
+            $shopId        = $app['shopId'] ?? null;
+            $key           = $app['apiKey'] ?? null;
+            $signingSecret = $app['webhookSigningSecret'] ?? null;
 
             if (isset($connection[$prefix . 'app_id'])) {
                 return null;
             }
 
-            if (!is_string($appId) || !self::isToken($appId) || !is_string($token) || !self::isToken($token) || !is_string($signingSecret)) {
+            if (!is_string($appId) || !self::isToken($appId)
+                || !is_string($shopId) || !self::isGuid($shopId)
+                || !is_string($key) || !self::isToken($key) || strncmp($key, 'ph_' . $prefix, strlen('ph_' . $prefix)) !== 0
+                || !is_string($signingSecret) || !self::isToken($signingSecret)) {
                 return null;
             }
 
             $connection[$prefix . 'app_id']                 = $appId;
-            $connection[$prefix . 'token']                  = $token;
+            $connection[$prefix . 'token']                  = $key;
+            $connection[$prefix . 'shop_id']                = $shopId;
             $connection[$prefix . 'webhook_signing_secret'] = $signingSecret;
         }
 
-        return isset($connection['live_app_id'], $connection['sandbox_app_id']) ? $connection : null;
+        // Two apps, never one under both kinds: an event's app is found by its kind, and its id names it to PaymentHood.
+        return isset($connection['live_app_id'], $connection['sandbox_app_id'])
+            && strcasecmp($connection['live_app_id'], $connection['sandbox_app_id']) !== 0 ? $connection : null;
     }
 
     /**
-     * What to tell the admin when Paymenthood did not answer 200.
+     * What to tell the admin when PaymentHood did not answer 200.
      */
     private static function exchangeFailureMessage(array $answer): string
     {
@@ -467,8 +621,11 @@ class ConnectService
                 return 'Paymenthood\'s authorization ran out before it was used: it lives one minute. Press Connect to try again.';
 
             case 403:
-                return 'Paymenthood refused the connection: the authorization was not made for this shop\'s request, '
+                return 'PaymentHood refused the connection: the authorization was not made for this shop\'s request, '
                     . 'or is for another project. Nothing was changed.';
+
+            case 409:
+                return htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_CODE_USED'), ENT_QUOTES, 'UTF-8');
 
             case 400:
                 if (self::isProjectClosed($answer['data'])) {
@@ -477,7 +634,7 @@ class ConnectService
                 break;
         }
 
-        return 'Paymenthood could not be reached, or it refused the request. Nothing was changed. Press Connect to try again.';
+        return 'PaymentHood could not be reached, or it refused the request. Nothing was changed. Press Connect to try again.';
     }
 
     private static function isProjectClosed($data): bool
@@ -537,6 +694,35 @@ class ConnectService
     }
 
     /** base64url without padding */
+    /**
+     * The shop's currency, its vendor's (VirtueMart's main vendor), as its ISO 4217 code in capitals; '' where it can't be
+     * read. VirtueMart's classes are loaded as its own extensions load them, where the request has not.
+     */
+    public static function shopCurrency(): string
+    {
+        try {
+            $config = defined('JPATH_ADMINISTRATOR') ? JPATH_ADMINISTRATOR . '/components/com_virtuemart/helpers/config.php' : '';
+            if ((!class_exists('VmModel') || !class_exists('shopFunctions')) && $config !== '' && is_file($config)) {
+                require_once $config;
+                \VmConfig::loadConfig();
+            }
+
+            if (!class_exists('VmModel') || !class_exists('shopFunctions')) {
+                return '';
+            }
+
+            $vendor = \VmModel::getModel('vendor')->getVendor(1);
+            $code   = \shopFunctions::getCurrencyByID((int) ($vendor->vendor_currency ?? 0), 'currency_code_3');
+        } catch (\Throwable $e) {
+            return '';
+        }
+
+        // a code that is no text is none
+        $code = is_string($code) ? strtoupper(trim($code)) : '';
+
+        return preg_match('/^[A-Z]{3}$/D', $code) === 1 ? $code : '';
+    }
+
     private static function base64Url(string $bytes): string
     {
         return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');

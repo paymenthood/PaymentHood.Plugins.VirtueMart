@@ -1,15 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <extension version="4.0" type="plugin" group="vmpayment" method="upgrade">
-    <name>VM Payment - Paymenthood</name>
-    <author>Paymenthood</author>
-    <creationDate>2026-12-02</creationDate>
-    <copyright>2024-2026 Paymenthood</copyright>
-    <license>GNU General Public License version 3 or later; see LICENSE.txt</license>
+    <name>VM Payment - PaymentHood</name>
+    <author>PaymentHood</author>
+    <copyright>(C) 2024-2026 OmegaHood LLC</copyright>
     <authorEmail>support@paymenthood.com</authorEmail>
-    <version>2.1.1</version>
-    <description>Paymenthood payment gateway integration for VirtueMart. Supports sandbox and live payment processing with comprehensive webhook handling and admin controls.</description>
+    <authorUrl>https://www.paymenthood.com</authorUrl>
+    <creationDate>2026-12-02</creationDate>
+    <license>GNU General Public License version 3 or later; see LICENSE.txt</license>
+    <version>2.2.0</version>
+    <description>PaymentHood payment gateway integration for VirtueMart. Supports sandbox and live payment processing with comprehensive webhook handling and admin controls.</description>
 
     <namespace path="src">PaymentHood\Plugin\Payment\Paymenthood</namespace>
+
+    <!-- Adds the plugin table's new columns on an update (VirtueMart adds them only when a payment method is saved). -->
+    <scriptfile>script.php</scriptfile>
 
     <files>
         <filename plugin="paymenthood">paymenthood.php</filename>
@@ -34,8 +38,8 @@
         System -> Plugins -> Paymenthood. Per-method order-status mapping
         lives in <vmconfig>.
 
-        The connection itself (project, app ids, API keys, webhook secrets)
-        is NOT a field of this form, and must never become one: every field
+        The connection itself (project, app ids, keys, shop ids, the events'
+        secrets) is NOT a field of this form, and must never become one: every field
         here is printed into the admin page and posted back on Save. It is
         kept in the custom_data column of the plugin's row in #__extensions,
         which no form touches (src/Service/ConnectionStore.php).
@@ -120,14 +124,6 @@
                        default="X"
                        label="VMPAYMENT_PAYMENTHOOD_STATUS_CANCELLED"
                        description="VMPAYMENT_PAYMENTHOOD_STATUS_CANCELLED_DESC" />
-
-                <field name="sandbox" type="radio"
-                       default="1"
-                       label="VMPAYMENT_PAYMENTHOOD_SANDBOX_LABEL"
-                       description="VMPAYMENT_PAYMENTHOOD_SANDBOX_DESC">
-                    <option value="1">VMPAYMENT_PAYMENTHOOD_SANDBOX</option>
-                    <option value="0">VMPAYMENT_PAYMENTHOOD_LIVE</option>
-                </field>
 
             </fieldset>
         </fields>

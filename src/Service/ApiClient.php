@@ -1,7 +1,13 @@
 <?php
 /**
- * Paymenthood API Client
- * Platform-agnostic HTTP client for all Paymenthood API calls
+ * PaymentHood API Client
+ *
+ * Every call the plugin makes to PaymentHood: its merchant API version 2 (https://www.paymenthood.com/developer/v2/), with
+ * the key of one app's shop ("ph_live_..." or "ph_sandbox_..."), and on the console API the connect, the shop's event
+ * subscription and the two anonymous reads that the settings and the checkout list show.
+ *
+ * Every call has a connect timeout and a total timeout. A refusal is logged by its problem (RFC 9457: its status, code,
+ * detail and trace id), never with the key, a token, a code or an answer that could hold one.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
@@ -10,339 +16,357 @@ namespace PaymentHood\Plugin\Payment\Paymenthood\Service;
 
 defined('_JEXEC') or die;
 
-use Exception;
 use Joomla\CMS\Http\HttpFactory;
-use Joomla\CMS\Log\Log;
 
 class ApiClient
 {
-    /**
-     * @var string Paymenthood App API URL
-     */
-    private $appApiUrl;
+    /** PaymentHood's console, where an admin connects the shop and manages its gateways */
+    const CONSOLE_URL = 'https://console.paymenthood.com';
 
-    /**
-     * @var string Paymenthood Payment API URL
-     */
-    private $paymentApiUrl;
+    /** The console API: the connect, a shop's event subscription, the providers and the checkout methods */
+    const CONSOLE_API_URL = 'https://console-api.paymenthood.com/api';
 
-    /**
-     * @var string Current app ID
-     */
+    /** The merchant API's origin: version 2's paths start at /v2/apps/{appId} */
+    const MERCHANT_API_URL = 'https://merchant-api.paymenthood.com';
+
+    /** The merchant API whose keys a connect asks for */
+    const API_VERSION = 2;
+
+    /** What a key of the merchant API version 2 starts with; a token of version 1 does not */
+    const KEY_PREFIX = 'ph_';
+
+    /** Seconds to connect, and for a whole call */
+    const CONNECT_TIMEOUT = 10;
+    const TIMEOUT         = 30;
+
+    /** The same for a read of a payment that an event or a buyer's return applies: short, as the order waits on it */
+    const READ_CONNECT_TIMEOUT = 5;
+    const READ_TIMEOUT         = 10;
+
+    /** @var string The app the calls are for, '' for the console calls that name none */
     private $appId;
 
-    /**
-     * @var string Current bearer token
-     */
-    private $token;
+    /** @var string The app's key, '' for the anonymous calls */
+    private $key;
 
-    /**
-     * @var callable Logger function
-     */
+    /** @var callable|null fn(string $message, string $level, string $stage), PaymentHelper::log's */
     private $logger;
 
-    /**
-     * Constructor
-     */
-    public function __construct(
-        string $appApiUrl,
-        string $paymentApiUrl,
-        string $appId,
-        string $token,
-        ?callable $logger = null
-    ) {
-        $this->appApiUrl = rtrim($appApiUrl, '/');
-        $this->paymentApiUrl = rtrim($paymentApiUrl, '/');
-        $this->appId = $appId;
-        $this->token = $token;
+    public function __construct(string $appId, string $key, ?callable $logger = null)
+    {
+        $this->appId  = $appId;
+        $this->key    = $key;
         $this->logger = $logger;
     }
 
+    /** Whether a stored token is a key of the merchant API version 2: no call is made with a token of version 1. */
+    public static function isKey(string $token): bool
+    {
+        return strlen($token) > strlen(self::KEY_PREFIX) && strncmp($token, self::KEY_PREFIX, strlen(self::KEY_PREFIX)) === 0;
+    }
+
+    // ── The console API ──────────────────────────────────────────────────────
+
     /**
-     * Complete a connect: trade the console's authorization code (it lives one minute), together with
-     * the code verifier this shop kept, for the project and a key of each of its two apps.
+     * Complete a connect: trade the console's authorization code (it lives one minute), together with the code verifier
+     * this shop kept, for the project and a key of the merchant API version 2 of each of its two apps' shops.
      *
-     * Only the HTTP status, or the error of a call that failed, is logged here. The request holds the
-     * code and the verifier, and the answer holds the API keys and the webhook signing secrets: none
-     * of them is ever written to a log.
+     * Only the HTTP status of a refusal is logged: the request holds the code and the verifier, and the answer the keys
+     * and the signing secrets.
      *
-     * @param string $projectId         Project UUID the console sent back
-     * @param string $authorizationCode The console's authorization code, sent as the Bearer token
-     * @param string $codeVerifier      The secret whose SHA-256 was this connect's code challenge
-     * @return array ['code' => HTTP status, 0 when the call itself failed; 'data' => decoded JSON body or null]
+     * @return array ['code' => HTTP status, 0 when PaymentHood did not answer; 'data' => the decoded answer, or null]
      */
     public function createConnection(string $projectId, string $authorizationCode, string $codeVerifier): array
     {
-        try {
-            $url = $this->appApiUrl . '/api/projects/' . rawurlencode($projectId) . '/connections';
+        $reply = $this->send(
+            'POST',
+            self::CONSOLE_API_URL . '/projects/' . rawurlencode($projectId) . '/connections',
+            ['codeVerifier' => $codeVerifier, 'apiVersion' => self::API_VERSION],
+            $authorizationCode,
+            [$authorizationCode, $codeVerifier],
+            'createConnection',
+            false
+        );
 
-            $response = HttpFactory::getHttp()->post($url, json_encode(['codeVerifier' => $codeVerifier]), [
-                'Content-Type'  => 'application/json',
-                'Accept'        => 'application/json',
-                'Authorization' => 'Bearer ' . $authorizationCode,
-            ], 15);
-
-            $code = (int) $response->code;
-            $data = json_decode((string) $response->body, true);
-
-            if ($code !== 200) {
-                $this->log("createConnection HTTP {$code}", 'warning');
-            }
-
-            return ['code' => $code, 'data' => is_array($data) ? $data : null];
-        } catch (\Throwable $e) {
-            // The message of a transport error names the host or the timeout; should one ever quote
-            // the request, the code and the verifier are cut out of it first.
-            $message = str_replace([$authorizationCode, $codeVerifier], '[removed]', $e->getMessage());
-            $this->log('createConnection exception: ' . get_class($e) . ': ' . $message, 'error');
-            return ['code' => 0, 'data' => null];
-        }
+        return ['code' => $reply['status'], 'data' => is_array($reply['json']) ? $reply['json'] : null];
     }
 
     /**
-     * Get payment checkout methods (providers + credit card option)
+     * Subscribe the app's shop to its payment events: PaymentHood posts each change of the shop's payments to $url, with
+     * "Authorization: Bearer $token". The address and its token are set together, in place of any set before; no address
+     * ends the events.
      *
-     * @return array Array of checkout method groups or [] on error
+     * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
+     */
+    public function setEventSubscription(string $shopId, ?string $url, string $token): array
+    {
+        return $this->send(
+            'PUT',
+            self::CONSOLE_API_URL . '/apps/' . rawurlencode($this->appId) . '/shops/' . rawurlencode($shopId) . '/event-subscription',
+            $url === null
+                ? ['url' => null]
+                : ['url' => $url, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $token],
+            $this->key,
+            [$token],
+            'setEventSubscription'
+        );
+    }
+
+    /**
+     * The app's checkout methods (the card, and each provider with its icons): display only, and empty for an app with no
+     * gateway. An anonymous read of the console API: the key is not sent. null when it fails.
      */
     public function fetchCheckoutMethods(): ?array
     {
-        if (empty($this->appId) || empty($this->token)) {
+        if ($this->appId === '') {
             return null;
         }
 
-        try {
-            $url = $this->appApiUrl . '/api/apps/' . urlencode($this->appId)
-                . '/payment-profiles/payment-checkout-methods';
+        $reply = $this->send(
+            'GET',
+            self::CONSOLE_API_URL . '/apps/' . rawurlencode($this->appId) . '/payment-profiles/payment-checkout-methods',
+            null,
+            '',
+            [],
+            'fetchCheckoutMethods'
+        );
 
-            $response = HttpFactory::getHttp()->get($url, [
-                'Accept'        => 'text/plain',
-                'Authorization' => 'Bearer ' . $this->token,
-            ], 10);
+        return $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : null;
+    }
 
-            if ($response->code !== 200) {
-                $this->log("fetchCheckoutMethods HTTP {$response->code}", 'warning');
-                return [];
-            }
+    /** Every provider PaymentHood supports, with its icons, for the settings: an anonymous read. [] when it fails. */
+    public function fetchProviders(): array
+    {
+        $reply = $this->send('GET', self::CONSOLE_API_URL . '/apps/providers', null, '', [], 'fetchProviders');
 
-            $data = json_decode($response->body, true);
-            return is_array($data) ? $data : [];
-        } catch (Exception $e) {
-            $this->log('fetchCheckoutMethods exception: ' . $e->getMessage(), 'error');
-            return [];
-        }
+        return $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : [];
+    }
+
+    // ── The merchant API version 2 ───────────────────────────────────────────
+
+    /** The app: isActive, isSetupCompleted, isSandbox, projectEndTime, and the key's shop and scopes. */
+    public function getApp(): array
+    {
+        return $this->merchant('GET', '', null, 'getApp');
+    }
+
+    /** The app's gateways that take a payment in the currency (ISO 4217), or null when they could not be read. */
+    public function listProfiles(string $currency): ?array
+    {
+        $reply = $this->merchant('GET', '/payment-profiles?' . http_build_query(['currency' => $currency], '', '&', PHP_QUERY_RFC3986),
+            null, 'listProfiles');
+
+        return $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : null;
+    }
+
+    /** A payment: 201 a new one, 200 the one its reference names where the input is the same, 409 referenceConflict. */
+    public function createPayment(array $request): array
+    {
+        return $this->merchant('POST', '/payments', $request, 'createPayment');
+    }
+
+    /** A payment by its id, read with the short timeouts: an event or a buyer's return applies it to its order. */
+    public function getPayment(string $paymentId): array
+    {
+        return $this->merchant('GET', '/payments/' . rawurlencode($paymentId), null, 'getPayment', self::READ_CONNECT_TIMEOUT, self::READ_TIMEOUT);
     }
 
     /**
-     * Get all available providers (public endpoint, cache 24h)
-     *
-     * @return array Array of provider objects or [] on error
+     * The payment a reference names, null for none or when it could not be read: a reference is unique in the shop.
      */
-    public function fetchProviders(): ?array
+    public function findPayment(string $referenceId): ?array
     {
-        try {
-            $url = $this->appApiUrl . '/api/apps/providers';
+        $reply = $this->merchant(
+            'GET',
+            '/payments?' . http_build_query(['referenceId' => $referenceId, 'pageSize' => 1], '', '&', PHP_QUERY_RFC3986),
+            null,
+            'findPayment'
+        );
 
-            $response = HttpFactory::getHttp()->get($url, [
-                'Accept' => 'application/json',
-            ], 10);
+        $payments = $reply['status'] === 200 && is_array($reply['json']['payments'] ?? null) ? $reply['json']['payments'] : [];
+        $first    = reset($payments);
 
-            if ($response->code !== 200) {
-                $this->log("fetchProviders HTTP {$response->code}", 'warning');
-                return [];
-            }
-
-            $data = json_decode($response->body, true);
-            return is_array($data) ? $data : [];
-        } catch (Exception $e) {
-            $this->log('fetchProviders exception: ' . $e->getMessage(), 'error');
-            return [];
-        }
+        return is_array($first) ? $first : null;
     }
 
     /**
-     * Create hosted payment session
-     *
-     * @param array $payload Hosted payment request payload
-     * @return string|null Redirect URL, or 'APP_INACTIVE'/'ALREADY_PAID' sentinel, or null on error
+     * A new checkout session of an open payment: its url takes the payer to the payment's checkout page. The url is the
+     * payer's secret: it is never logged, and goes to the payer alone.
      */
-    public function createHostedPayment(array $payload): ?string
+    public function createCheckoutSession(string $paymentId): array
     {
-        if (empty($this->appId) || empty($this->token)) {
-            return null;
-        }
+        return $this->merchant('POST', '/payments/' . rawurlencode($paymentId) . '/checkout-sessions', new \stdClass(), 'createCheckoutSession');
+    }
 
-        try {
-            $url = $this->paymentApiUrl . '/api/apps/' . urlencode($this->appId) . '/payments/hosted-page';
+    /**
+     * A new checkout session's link: the url of a 201, where it is an absolute https:// address with a host (nothing else
+     * is a page to send the payer to, or to show as a link), else ''.
+     */
+    public static function checkoutUrl(array $sessionReply): string
+    {
+        $url = $sessionReply['json']['url'] ?? null;
 
-            $response = HttpFactory::getHttp()->post($url, json_encode($payload), [
-                'Content-Type'  => 'application/json',
-                'Accept'        => 'application/json',
-                'Authorization' => 'Bearer ' . $this->token,
-            ], 15);
+        return $sessionReply['status'] === 201 && is_string($url) && strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https'
+            && (string) parse_url($url, PHP_URL_HOST) !== '' && strpbrk($url, " \t\r\n") === false ? $url : '';
+    }
 
-            // Success
-            if ($response->code === 200 || $response->code === 201) {
-                $data = json_decode($response->body, true);
-                return $data['redirectUrl'] ?? null;
-            }
+    // ── Refusals ─────────────────────────────────────────────────────────────
 
-            // HTTP 400 - check for AppInactiveException
-            if ($response->code === 400) {
-                $errorBody = json_decode($response->body, true);
-
-                if (is_array($errorBody) && ($errorBody['TypeName'] ?? '') === 'AppInactiveException') {
-                    $this->log('App is inactive (project expired)', 'warning');
-                    return 'APP_INACTIVE';
+    /**
+     * A refusal's problem (RFC 9457): its status, and the code, detail and trace id it names ('' where it names none). The
+     * console API answers its own refusals with a type name and a message, read as the code and the detail.
+     *
+     * @return array ['status' => int, 'code' => string, 'detail' => string, 'traceId' => string]
+     */
+    public static function problem(array $reply): array
+    {
+        $json = is_array($reply['json'] ?? null) ? $reply['json'] : [];
+        $text = static function (array $names) use ($json): string {
+            foreach ($names as $name) {
+                if (isset($json[$name]) && is_string($json[$name]) && $json[$name] !== '') {
+                    return $json[$name];
                 }
-
-                // Try to recover existing payment
-                $orderId = $payload['referenceId'] ?? null;
-                if ($orderId) {
-                    $existingUrl = $this->getPaymentByReference($orderId);
-                    if (is_array($existingUrl)) {
-                        $state = strtolower($existingUrl['paymentState'] ?? '');
-
-                        if ($state === 'captured') {
-                            $this->log("Order {$orderId} already paid", 'info');
-                            return 'ALREADY_PAID';
-                        }
-
-                        if (!empty($existingUrl['redirectUrl'])) {
-                            $this->log("Recovered existing payment for order {$orderId}", 'info');
-                            return $existingUrl['redirectUrl'];
-                        }
-                    }
-                }
-
-                $this->log("createHostedPayment HTTP 400: {$response->body}", 'warning');
-                return null;
             }
 
-            $this->log("createHostedPayment HTTP {$response->code}: {$response->body}", 'error');
-            return null;
-        } catch (Exception $e) {
-            $this->log('createHostedPayment exception: ' . $e->getMessage(), 'error');
-            return null;
+            return '';
+        };
+
+        return [
+            'status'  => (int) ($reply['status'] ?? 0),
+            'code'    => $text(['code', 'typeName', 'TypeName']),
+            'detail'  => $text(['detail', 'message', 'Message']),
+            'traceId' => $text(['traceId']),
+        ];
+    }
+
+    /** Whether PaymentHood refused the call because the app is inactive (its project unpaid or closed). */
+    public static function isAppInactive(array $reply): bool
+    {
+        $problem = self::problem($reply);
+
+        return $problem['status'] >= 400 && $problem['code'] === 'appInactive';
+    }
+
+    /** Whether PaymentHood refused a payment because no gateway of the app takes its currency. */
+    public static function isCurrencyRefusal(array $reply): bool
+    {
+        $problem = self::problem($reply);
+
+        return $problem['status'] >= 400 && $problem['code'] === 'invalidPaymentProfile';
+    }
+
+    /** A refusal in one line, for the log: its trace id is what PaymentHood's support finds it by. */
+    public static function describe(array $reply): string
+    {
+        $problem = self::problem($reply);
+
+        if ($problem['status'] === 0) {
+            return 'PaymentHood did not answer';
         }
+
+        return 'HTTP ' . $problem['status']
+            . ($problem['code'] !== '' ? ' ' . $problem['code'] : '')
+            . ($problem['detail'] !== '' ? ': ' . $problem['detail'] : '')
+            . ($problem['traceId'] !== '' ? ' (trace id ' . $problem['traceId'] . ')' : '');
+    }
+
+    // ── Sending ──────────────────────────────────────────────────────────────
+
+    /** A call to /v2/apps/{appId}{path} with the app's key. */
+    private function merchant(string $method, string $path, $body, string $what, int $connectTimeout = self::CONNECT_TIMEOUT,
+        int $timeout = self::TIMEOUT): array
+    {
+        return $this->send($method, self::MERCHANT_API_URL . '/v2/apps/' . rawurlencode($this->appId) . $path, $body, $this->key, [], $what,
+            true, $connectTimeout, $timeout);
     }
 
     /**
-     * Get payment by reference ID (order ID)
-     *
-     * @param string $referenceId Order reference ID
-     * @return array|null Array with payment data or null on error
+     * @param array|\stdClass|null $body    Sent as JSON; null sends none
+     * @param string               $bearer  The Authorization header's token, '' for none
+     * @param string[]             $secrets Values no log line shows, beside the key
+     * @param bool                 $explain Whether a refusal's problem goes into the log (false: its status alone)
+     * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
      */
-    public function getPaymentByReference(string $referenceId): ?array
+    private function send(string $method, string $url, $body, string $bearer, array $secrets, string $what, bool $explain = true,
+        int $connectTimeout = self::CONNECT_TIMEOUT, int $timeout = self::TIMEOUT): array
     {
-        if (empty($this->appId) || empty($this->token)) {
-            return null;
+        $headers = ['Accept' => 'application/json'];
+
+        if ($bearer !== '') {
+            $headers['Authorization'] = 'Bearer ' . $bearer;
+        }
+
+        $data = null;
+
+        if ($body !== null) {
+            $headers['Content-Type'] = 'application/json';
+            $data = (string) json_encode($body, JSON_UNESCAPED_SLASHES);
         }
 
         try {
-            $url = $this->paymentApiUrl . '/api/apps/' . urlencode($this->appId)
-                . '/payments/referenceId:' . urlencode($referenceId);
+            $http = HttpFactory::getHttp(self::httpOptions($connectTimeout, $timeout));
 
-            $response = HttpFactory::getHttp()->get($url, [
-                'Authorization' => 'Bearer ' . $this->token,
-                'Content-Type'  => 'application/json',
-            ], 10);
-
-            if ($response->code !== 200) {
-                $this->log("getPaymentByReference HTTP {$response->code} for ref {$referenceId}", 'warning');
-                return null;
+            switch ($method) {
+                case 'GET':
+                    $response = $http->get($url, $headers, $timeout);
+                    break;
+                case 'POST':
+                    $response = $http->post($url, $data, $headers, $timeout);
+                    break;
+                case 'PUT':
+                    $response = $http->put($url, $data, $headers, $timeout);
+                    break;
+                default:
+                    throw new \InvalidArgumentException('No such method: ' . $method);
             }
 
-            $data = json_decode($response->body, true);
-            return is_array($data) ? $data : null;
-        } catch (Exception $e) {
-            $this->log('getPaymentByReference exception: ' . $e->getMessage(), 'error');
-            return null;
+            $status = (int) $response->code;
+            $text   = (string) $response->body;
+        } catch (\Throwable $e) {
+            // A transport error names the host or the timeout; should one ever quote the request, its secrets go first.
+            $this->log($what . ': PaymentHood did not answer - ' . get_class($e) . ': ' . $e->getMessage(), 'error', $secrets);
+
+            return ['status' => 0, 'json' => null];
         }
+
+        $reply = ['status' => $status, 'json' => $text !== '' ? json_decode($text, true) : null];
+
+        if ($status < 200 || $status > 299) {
+            $this->log(
+                $what . ': refused - ' . ($explain ? self::describe($reply) : 'HTTP ' . $status),
+                $status >= 500 ? 'error' : 'warning',
+                $secrets
+            );
+        }
+
+        return $reply;
     }
 
     /**
-     * Register webhook authorization secret
-     *
-     * @param string $secret 64-char hex webhook secret
-     * @return bool True on success
+     * Joomla's curl transport takes a call's one timeout as its connect timeout and its total timeout alike: the connect
+     * gets its own here. (Without curl, Joomla's other transports take the total alone.)
      */
-    public function registerWebhookSecret(string $secret): bool
+    private static function httpOptions(int $connectTimeout, int $timeout): array
     {
-        if (empty($this->appId) || empty($this->token)) {
-            return false;
-        }
-
-        try {
-            $url = $this->appApiUrl . '/api/apps/' . urlencode($this->appId);
-
-            $payload = [
-                'webhookAuthorizationHeaderScheme'    => ['value' => 'Bearer'],
-                'webhookAuthorizationHeaderParameter' => ['value' => $secret],
-            ];
-
-            $response = HttpFactory::getHttp()->patch($url, json_encode($payload), [
-                'Accept'        => 'text/plain',
-                'Content-Type'  => 'application/json',
-                'Authorization' => 'Bearer ' . $this->token,
-            ], 10);
-
-            if ($response->code !== 200) {
-                $this->log("registerWebhookSecret HTTP {$response->code}", 'warning');
-                return false;
-            }
-
-            return true;
-        } catch (Exception $e) {
-            // Should the error ever quote the request, the webhook secret is cut out of it first.
-            $this->log('registerWebhookSecret exception: ' . str_replace($secret, '[removed]', $e->getMessage()), 'error');
-            return false;
-        }
+        return defined('CURLOPT_CONNECTTIMEOUT') && defined('CURLOPT_TIMEOUT')
+            ? ['transport.curl' => [CURLOPT_CONNECTTIMEOUT => $connectTimeout, CURLOPT_TIMEOUT => $timeout]]
+            : [];
     }
 
     /**
-     * Get app status (check if first gateway connected)
-     *
-     * @return array|null Array with [appId, isConnectFirstGateway] or null on error
+     * Log a line, the key and the call's secrets cut out of it first: a failed call's error may quote the request, and
+     * neither may reach the log.
      */
-    public function getAppStatus(): ?array
+    private function log(string $message, string $level, array $secrets = []): void
     {
-        if (empty($this->appId) || empty($this->token)) {
-            return null;
-        }
-
-        try {
-            $url = $this->appApiUrl . '/api/apps/' . urlencode($this->appId);
-
-            $response = HttpFactory::getHttp()->get($url, [
-                'Accept'        => 'application/json',
-                'Authorization' => 'Bearer ' . $this->token,
-            ], 10);
-
-            if ($response->code !== 200) {
-                $this->log("getAppStatus HTTP {$response->code}", 'warning');
-                return null;
+        foreach (array_merge([$this->key], $secrets) as $secret) {
+            if (is_string($secret) && $secret !== '') {
+                $message = str_replace($secret, '[removed]', $message);
             }
-
-            $data = json_decode($response->body, true);
-            return is_array($data) ? $data : null;
-        } catch (Exception $e) {
-            $this->log('getAppStatus exception: ' . $e->getMessage(), 'error');
-            return null;
-        }
-    }
-
-    /**
-     * Log message. The client's own API key is cut out of it first: the error of a failed call may
-     * quote the request, and a key must never reach the log.
-     */
-    private function log(string $message, string $level = 'info')
-    {
-        if ($this->token !== '') {
-            $message = str_replace($this->token, '[removed]', $message);
         }
 
-        if ($this->logger && is_callable($this->logger)) {
-            call_user_func($this->logger, $message, $level);
+        if ($this->logger !== null) {
+            call_user_func($this->logger, $message, $level, 'api');
         }
     }
 }

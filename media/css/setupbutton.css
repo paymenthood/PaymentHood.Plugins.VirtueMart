@@ -214,3 +214,27 @@
 @media (max-width: 767px) {
     .ph-card-disconnected-header { align-items: flex-start; }
 }
+
+/* Atum's dark primary is navy, on the navy card: "Connect to another project" takes a light blue there. */
+[data-bs-theme="dark"] .ph-connect-actions .btn-outline-primary,
+[data-ph-dark] .ph-connect-actions .btn-outline-primary {
+    --bs-btn-color: #93c5fd;
+    --bs-btn-border-color: #60a5fa;
+    --bs-btn-hover-color: #0f172a;
+    --bs-btn-hover-bg: #93c5fd;
+    --bs-btn-hover-border-color: #93c5fd;
+    --bs-btn-active-color: #0f172a;
+    --bs-btn-active-bg: #60a5fa;
+    --bs-btn-active-border-color: #60a5fa;
+    --bs-btn-focus-shadow-rgb: 96, 165, 250;
+    /* Atum builds Bootstrap with no prefix: its .btn reads these */
+    --btn-color: #93c5fd;
+    --btn-border-color: #60a5fa;
+    --btn-hover-color: #0f172a;
+    --btn-hover-bg: #93c5fd;
+    --btn-hover-border-color: #93c5fd;
+    --btn-active-color: #0f172a;
+    --btn-active-bg: #60a5fa;
+    --btn-active-border-color: #60a5fa;
+    --btn-focus-shadow-rgb: 96, 165, 250;
+}

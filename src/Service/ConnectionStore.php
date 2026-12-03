@@ -1,19 +1,21 @@
 <?php
 /**
- * Paymenthood Connection Store
+ * PaymentHood Connection Store
  *
- * Where the shop's connection to a Paymenthood project is kept: the project, and for its live app and
- * its sandbox app the app id, the API key and the webhook secrets. It is one JSON value in the plugin's
- * own row of #__extensions, in the custom_data column, written whole or not at all.
+ * Where the shop's connection to a PaymentHood project is kept: the project, the site's public address the connect fixed,
+ * and for its live app and its sandbox app the app id, the key of the app's shop, the shop's id, the secrets of its events
+ * and whether the shop was subscribed to them. It is one JSON value in the plugin's own row of #__extensions, in the
+ * custom_data column, written whole or not at all.
  *
- * It is NOT in the params column, on purpose. The params are the settings form: Joomla prints every
- * field of that form into the admin page, takes it back on Save, and rewrites the whole column from
- * what was posted. A key kept there survives a Save only as a hidden form field, which puts it into
- * the page's HTML and lets the browser send it back. custom_data is no field of any form: Joomla's
- * Save loads the row, binds the form's fields and stores the row again, so it stays as it was.
+ * It is NOT in the params column, on purpose. The params are the settings form: Joomla prints every field of that form
+ * into the admin page, takes it back on Save, and rewrites the whole column from what was posted. A key kept there
+ * survives a Save only as a hidden form field, which puts it into the page's HTML and lets the browser send it back.
+ * custom_data is no field of any form: Joomla's Save loads the row, binds the form's fields and stores the row again, so
+ * it stays as it was.
  *
- * Versions up to 2.0.13 did keep the connection in the params. load() carries such a connection over
- * to custom_data the first time it runs after an update, so an updated shop stays connected.
+ * Tokens of the merchant API version 1 are no connection: a connection made before 2.2.0 (in custom_data, whole or
+ * damaged), or the one a version up to 2.0.13 left in the params, is read only to be named as one to connect again (isV2(),
+ * read()['legacy']); nothing is carried over, and a connect or a disconnect removes the params' old values.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
@@ -29,25 +31,41 @@ class ConnectionStore
 {
     /**
      * Every value of a stored connection.
-     *   *_token                  the app's API key
-     *   *_webhook_secret         the Bearer token the plugin registers with the app, and checks on each webhook
-     *   *_webhook_signing_secret the secret Paymenthood signs the app's webhooks with, whose signature the plugin
-     *                            checks on each webhook (Helper\WebhookSignature)
+     *   site_url                 the site's public address (its root, with a trailing slash) as the admin's request that
+     *                            started the connect had it: where Joomla has no https:// Live Site, the buyer's return
+     *                            address and the events address are made of it, never of a buyer's request's host
+     *   *_token                  the key of the app's shop ("ph_live_..." / "ph_sandbox_..."), or a token of version 1 that
+     *                            a connect before 2.2.0 stored, which no call is made with
+     *   *_shop_id                the shop the key is of, in its app
+     *   *_webhook_secret         the Bearer token the shop's events carry: the plugin sets it with the event subscription
+     *                            at the connect, and checks it on each event
+     *   *_webhook_signing_secret the secret PaymentHood signs the shop's events with, whose signature the plugin checks on
+     *                            each event (Helper\WebhookSignature)
+     *   *_events                 '1' when the connect subscribed the shop to its events, '' when that step failed: the
+     *                            app takes no payment until the admin connects again, which redoes it
      */
     const KEYS = [
         'project_id',
         'project_name',
+        'site_url',
         'live_app_id',
         'live_token',
+        'live_shop_id',
         'live_webhook_secret',
         'live_webhook_signing_secret',
+        'live_events',
         'sandbox_app_id',
         'sandbox_token',
+        'sandbox_shop_id',
         'sandbox_webhook_secret',
         'sandbox_webhook_signing_secret',
+        'sandbox_events',
     ];
 
-    /** The values no connection is without. A stored value that lacks one of them is no connection. */
+    /**
+     * The values no connection is without. A stored value that lacks one of them is no connection. (A connection made
+     * before 2.2.0 has no shop ids: it is still read, to be named as one to connect again.)
+     */
     const REQUIRED_KEYS = [
         'project_id',
         'live_app_id',
@@ -56,11 +74,7 @@ class ConnectionStore
         'sandbox_token',
     ];
 
-    /**
-     * Fields of the settings form in which versions up to 2.0.13 kept the connection. A connection is
-     * whole only with all seven. load() carries a whole one over and then removes the fields from
-     * the params; nothing else reads them.
-     */
+    /** The settings form's fields in which versions up to 2.0.13 kept their connection: tokens of version 1. */
     const LEGACY_PARAMS = [
         'project_id',
         'sandbox_app_id',
@@ -75,56 +89,138 @@ class ConnectionStore
     const MAX_LENGTH = 60000;
 
     /**
-     * The shop's connection, with every key of KEYS as a string, or [] when the shop is not connected.
-     *
-     * It also finishes an update from a version that kept the connection in the params: see
-     * carryOverLegacy(). That happens once, at the first request that asks for the connection.
+     * The shop's connection, with every key of KEYS as a string, or [] when none is stored (or it could not be read).
      */
     public static function load(): array
+    {
+        return self::read()['connection'];
+    }
+
+    /**
+     * The plugin's row read once: the connection as load() gives it, the old connection values a version up to 2.0.13
+     * left in the params (non-empty ones; [] for none), and the params themselves (the settings form: sandbox mode).
+     *
+     * @param bool $strict Whether a failure to read throws (an event answers 500, never "not connected"); else it is
+     *                     logged and read as nothing stored
+     * @return array ['connection' => array, 'legacy' => array, 'params' => array]
+     */
+    public static function read(bool $strict = false): array
     {
         try {
             $row = self::readRow();
         } catch (\Throwable $e) {
+            if ($strict) {
+                throw $e;
+            }
+
             PaymentHelper::logThrowable('connection.read', $e);
-            return [];
+            return ['connection' => [], 'legacy' => [], 'params' => []];
         }
 
-        if ($row === null) {
-            return [];
-        }
+        $params = json_decode((string) ($row['params'] ?? ''), true);
+        $params = is_array($params) ? $params : [];
 
-        $customData = (string) ($row['custom_data'] ?? '');
+        $customData = $row === null ? '' : (string) ($row['custom_data'] ?? '');
         $connection = self::decode($customData);
-        $legacy     = self::legacyValues((string) ($row['params'] ?? ''));
 
-        return $legacy === [] ? $connection : self::carryOverLegacy($legacy, $connection, $customData);
+        return [
+            'connection' => $connection,
+            // A stored value that is no whole connection, but still holds a token of version 1, is one to make again too.
+            'legacy'     => self::legacyValues($params) + ($connection === [] ? self::survivingTokens($customData) : []),
+            'params'     => $params,
+        ];
     }
 
     /**
-     * Store a connection in place of whatever was stored before. All of it or nothing:
-     * returns false, and leaves the stored connection as it was, when a required value is missing.
+     * What a stored value that is no whole connection (damaged, or cut short) still holds of one an earlier version made: a
+     * token of version 1 (a live or sandbox token that is no key of version 2), with the project and the app ids beside
+     * it, for the settings to name as one to connect again. [] where it holds no such token.
      */
-    public static function save(array $connection): bool
+    private static function survivingTokens(string $json): array
     {
-        $json = self::encode($connection);
+        $data = $json !== '' ? json_decode($json, true) : null;
 
-        if ($json === null || !self::write($json)) {
-            return false;
+        if (!is_array($data)) {
+            return [];
         }
 
-        // An older version's fields, should any still be there, are of the connection this one replaced.
-        self::removeLegacyParams();
+        $found = [];
+
+        foreach (['live_token', 'sandbox_token'] as $key) {
+            $token = $data[$key] ?? null;
+
+            if (is_string($token) && $token !== '' && !ApiClient::isKey($token)) {
+                $found[$key] = $token;
+            }
+        }
+
+        if ($found === []) {
+            return [];
+        }
+
+        foreach (['project_id', 'live_app_id', 'sandbox_app_id'] as $key) {
+            if (is_string($data[$key] ?? null) && $data[$key] !== '') {
+                $found[$key] = $data[$key];
+            }
+        }
+
+        return $found;
+    }
+
+    /**
+     * Whether a connection is one the plugin calls PaymentHood with: both apps' ids, both keys of the merchant API
+     * version 2 (each of its own kind), both events' Bearer tokens and both signing secrets. A connection made before
+     * 2.2.0 is not, and no call is made with its tokens.
+     */
+    public static function isV2(array $connection): bool
+    {
+        foreach (['live', 'sandbox'] as $mode) {
+            foreach (['_app_id', '_webhook_secret', '_webhook_signing_secret'] as $value) {
+                if ((string) ($connection[$mode . $value] ?? '') === '') {
+                    return false;
+                }
+            }
+
+            if (strncmp((string) ($connection[$mode . '_token'] ?? ''), 'ph_' . $mode . '_', strlen('ph_' . $mode . '_')) !== 0) {
+                return false;
+            }
+        }
 
         return true;
     }
 
     /**
-     * Remove the stored connection: the project, both app ids, both API keys and all webhook secrets.
+     * What the settings name of an old connection in the params: its project and its app ids, nothing else.
+     */
+    public static function legacyConnection(array $legacy): array
+    {
+        $connection = array_fill_keys(self::KEYS, '');
+
+        foreach (['project_id', 'live_app_id', 'sandbox_app_id'] as $key) {
+            $connection[$key] = (string) ($legacy[$key] ?? '');
+        }
+
+        return $connection;
+    }
+
+    /**
+     * Store a connection in place of whatever was stored before, an old connection of the params included. All of it or
+     * nothing: returns false, and leaves the stored connection as it was, when a required value is missing or the old
+     * values could not be removed.
+     */
+    public static function save(array $connection): bool
+    {
+        $json = self::encode($connection);
+
+        return $json !== null && self::removeLegacyParams() && self::write($json);
+    }
+
+    /**
+     * Remove the stored connection: the project, both app ids, keys, shop ids and the events' secrets, and an old
+     * connection of the params too.
      */
     public static function clear(): bool
     {
-        // An older version's fields go first: left behind, they would be carried over again by the
-        // next load() and undo the disconnect.
         return self::removeLegacyParams() && self::write('');
     }
 
@@ -149,118 +245,22 @@ class ConnectionStore
         return $id;
     }
 
-    // ── An older version's connection ────────────────────────────────────────
+    // ── An old connection of the params ──────────────────────────────────────
 
-    /**
-     * Deal with the connection fields a version up to 2.0.13 left in the params (the settings form).
-     *
-     * A whole old connection, while nothing is stored in the new place yet, is carried over: all of
-     * it at once into custom_data, and the old fields are removed only after custom_data was read
-     * back with it. Its project name was never stored, so it stays empty and the settings show the
-     * project id in its place; the signing secrets were never given, so they stay empty too. The
-     * webhook Bearer tokens are the ones the apps already send, so nothing has to be registered again.
-     * Should the write be refused, the old fields stay for the next request and the shop goes on
-     * with them: an update never takes a connected shop offline.
-     *
-     * Old fields that are no whole connection, and old fields beside a connection that is already
-     * stored in the new place, are just removed.
-     *
-     * @param array  $legacy     The old fields found in the params
-     * @param array  $connection The connection stored in the new place, [] when there is none
-     * @param string $customData custom_data as it was read with them
-     * @return array The connection to use
-     */
-    private static function carryOverLegacy(array $legacy, array $connection, string $customData): array
+    /** The old connection values that the params hold, the non-empty ones. */
+    private static function legacyValues(array $params): array
     {
-        $whole   = $connection === [] ? self::wholeLegacyConnection($legacy) : [];
-        $carried = false;
-
-        if ($whole !== []) {
-            $json = self::encode($whole);
-
-            // Written only while custom_data is still what was read: a connect that completed in
-            // the meantime is never overwritten with the old connection.
-            if ($json !== null && self::write($json, $customData)) {
-                $connection = $whole;
-                $carried    = true;
-                PaymentHelper::log(
-                    sprintf(
-                        'Connection of an older version carried over | projectId=%s liveAppId=%s sandboxAppId=%s',
-                        $whole['project_id'],
-                        $whole['live_app_id'],
-                        $whole['sandbox_app_id']
-                    ),
-                    'info',
-                    'connection.carryover'
-                );
-            } else {
-                // Either another request has stored a connection in the meantime, and that one
-                // stands, or the write was refused.
-                $connection = self::readStored();
-
-                if ($connection === []) {
-                    PaymentHelper::log(
-                        'Connection of an older version could not be carried over - it stays in the params for the next request | projectId=' . $whole['project_id'],
-                        'error',
-                        'connection.carryover'
-                    );
-                    return $whole;
-                }
+        return array_filter(
+            array_intersect_key($params, array_flip(self::LEGACY_PARAMS)),
+            static function ($value): bool {
+                return $value !== '' && $value !== null;
             }
-        }
-
-        // Only now do the old fields go.
-        if (!self::removeLegacyParams()) {
-            PaymentHelper::log('Connection fields of an older version could not be removed from the params', 'warning', 'connection.carryover');
-        } elseif (!$carried) {
-            PaymentHelper::log(
-                'Connection fields of an older version removed from the params | reason=' . ($connection === [] ? 'incomplete' : 'replaced'),
-                'info',
-                'connection.carryover'
-            );
-        }
-
-        return $connection;
+        );
     }
 
     /**
-     * The old connection fields that the params hold, [] when they hold none.
-     */
-    private static function legacyValues(string $paramsJson): array
-    {
-        $params = json_decode($paramsJson, true);
-
-        return is_array($params) ? array_intersect_key($params, array_flip(self::LEGACY_PARAMS)) : [];
-    }
-
-    /**
-     * The connection that old fields make, in this store's keys, or [] unless all seven are there:
-     * the project id, both app ids, both API keys and both webhook Bearer tokens.
-     */
-    private static function wholeLegacyConnection(array $legacy): array
-    {
-        foreach (self::LEGACY_PARAMS as $key) {
-            if (!is_string($legacy[$key] ?? null) || $legacy[$key] === '') {
-                return [];
-            }
-        }
-
-        return [
-            'project_id'                     => $legacy['project_id'],
-            'project_name'                   => '',
-            'live_app_id'                    => $legacy['live_app_id'],
-            'live_token'                     => $legacy['live_token'],
-            'live_webhook_secret'            => $legacy['live_webhook_secret'],
-            'live_webhook_signing_secret'    => '',
-            'sandbox_app_id'                 => $legacy['sandbox_app_id'],
-            'sandbox_token'                  => $legacy['sandbox_token'],
-            'sandbox_webhook_secret'         => $legacy['sandbox_webhook_secret'],
-            'sandbox_webhook_signing_secret' => '',
-        ];
-    }
-
-    /**
-     * Take the old connection fields out of the params. Returns whether the params hold none (any more).
+     * Take the old connection fields out of the params, only while the params are still what was read: a Save of the
+     * settings in the meantime has dropped them itself, and its values are not written over. Whether none is left.
      */
     private static function removeLegacyParams(): bool
     {
@@ -285,8 +285,6 @@ class ConnectionStore
                 return false;
             }
 
-            // Only while the params are still what was read: a Save of the settings in the meantime
-            // has dropped these fields itself, and its values must not be written over.
             $db    = Factory::getDbo();
             $query = $db->getQuery(true)
                 ->update($db->quoteName('#__extensions'))
@@ -300,10 +298,11 @@ class ConnectionStore
 
             $after = self::readRow();
 
-            return $after !== null && self::legacyValues((string) ($after['params'] ?? '')) === [];
+            return $after !== null && array_intersect_key((array) json_decode((string) ($after['params'] ?? ''), true),
+                array_flip(self::LEGACY_PARAMS)) === [];
         } catch (\Throwable $e) {
-            // The statement's condition holds the old API keys, and a database error may quote its
-            // statement: the error's class and place, never its message.
+            // The statement's condition holds the old tokens, and a database error may quote its statement: the error's
+            // class and place, never its message.
             PaymentHelper::log(
                 sprintf('Could not rewrite the params | exception=%s at=%s:%d', get_class($e), basename($e->getFile()), $e->getLine()),
                 'error',
@@ -374,26 +373,9 @@ class ConnectionStore
     }
 
     /**
-     * The connection that custom_data holds right now, [] when it holds none.
-     */
-    private static function readStored(): array
-    {
-        try {
-            $row = self::readRow();
-        } catch (\Throwable $e) {
-            return [];
-        }
-
-        return self::decode((string) ($row['custom_data'] ?? ''));
-    }
-
-    /**
      * Write custom_data in one statement and confirm it by reading it back.
-     *
-     * @param string      $customData   The value to store
-     * @param string|null $onlyIfStored When given: write only while custom_data still is this value
      */
-    private static function write(string $customData, ?string $onlyIfStored = null): bool
+    private static function write(string $customData): bool
     {
         try {
             $db    = Factory::getDbo();
@@ -404,10 +386,6 @@ class ConnectionStore
                 ->where($db->quoteName('type')    . ' = ' . $db->quote('plugin'))
                 ->where($db->quoteName('folder')  . ' = ' . $db->quote('vmpayment'));
 
-            if ($onlyIfStored !== null) {
-                $query->where($db->quoteName('custom_data') . ' = ' . $db->quote($onlyIfStored));
-            }
-
             $db->setQuery($query);
             $db->execute();
 
@@ -415,7 +393,7 @@ class ConnectionStore
 
             return $stored !== null && (string) ($stored['custom_data'] ?? '') === $customData;
         } catch (\Throwable $e) {
-            // The statement holds the API keys, and a database error may quote its statement:
+            // The statement holds the keys, and a database error may quote its statement:
             // the error's class and place, never its message.
             PaymentHelper::log(
                 sprintf('Could not write the connection | exception=%s at=%s:%d', get_class($e), basename($e->getFile()), $e->getLine()),

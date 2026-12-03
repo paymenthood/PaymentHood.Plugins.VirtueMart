@@ -1,8 +1,8 @@
 <?php
 /**
- * Paymenthood Webhook Signature
+ * PaymentHood Webhook Signature
  *
- * Paymenthood signs every webhook as the Standard Webhooks specification has it: the headers webhook-id,
+ * PaymentHood signs every webhook as the Standard Webhooks specification has it: the headers webhook-id,
  * webhook-timestamp and webhook-signature, the last one holding "v1," and the base64 of the HMAC-SHA256 of
  * "{webhook-id}.{webhook-timestamp}.{body}", keyed with the app's signing secret. This checks one.
  *
@@ -129,7 +129,7 @@ final class WebhookSignature
     }
 
     /**
-     * The HMAC key a signing secret stands for, as Paymenthood's server reads one (WebhookSigningSecrets.GetStandardKey):
+     * The HMAC key a signing secret stands for, as PaymentHood's server reads one (WebhookSigningSecrets.GetStandardKey):
      * the secret without a leading "whsec_", base64 or base64url, padded, decoded strictly. A secret that is neither,
      * or that stands for no bytes, is its own key: its bytes as they are, "whsec_" and all.
      */

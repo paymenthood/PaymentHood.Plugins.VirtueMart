@@ -11,18 +11,19 @@ Paymenthood dashboard, and you switch providers without changing your store.
 | PHP | 8.0+ |
 | Plugin | `plg_vmpayment_paymenthood` (group `vmpayment`) |
 | Namespace | `PaymentHood\Plugin\Payment\Paymenthood` |
-| Version | 2.1.1 |
+| Version | 2.2.0 |
 | License | GNU General Public License v3 or later |
 
 ## Features
 
+- Built on Paymenthood's [merchant API version 2](https://www.paymenthood.com/developer/v2/).
 - Hosted-page checkout — PCI-friendly redirect flow.
 - Multi-provider checkout — offer every provider you connect, in one place.
 - One-click connect to a Paymenthood project — no manual API keys.
 - Sandbox + Live credentials stored side by side; switch with one toggle.
-- Server-to-server webhook, checked by its `Bearer` token and its Standard Webhooks signature.
-- Return and cancel pages that act on an order only for its buyer.
-- Authoritative order-status sync (webhook, with a return-page re-check as a fallback).
+- Payment events, server to server, checked by their `Bearer` token and their Standard Webhooks signature.
+- A return page that acts on an order only for its buyer.
+- Authoritative order-status sync: the shop's payment events, and a re-check on the buyer's return.
 - Per-method mapping of VirtueMart order states (pending / success / failed / refunded / cancelled).
 - Accepted-currency restriction per payment method.
 - Automatic update server for in-place upgrades.
@@ -32,7 +33,7 @@ Paymenthood dashboard, and you switch providers without changing your store.
 
 1. Install the plugin zip via **System → Install → Extensions** in Joomla.
 2. Enable it at **System → Plugins → "VM Payment - Paymenthood"** (group `vmpayment`).
-3. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**, sign in to the Paymenthood console and choose the project this shop belongs to — sandbox and live credentials (and the webhook secrets) are stored automatically. See [Connecting the shop](#connecting-the-shop).
+3. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**, sign in to the Paymenthood console and choose the project this shop belongs to — the sandbox and live keys (and the events' secrets) are stored, and Paymenthood is told where to send the shop's payment events. See [Connecting the shop](#connecting-the-shop).
 4. In **VirtueMart → Shop → Payment Methods**, create a payment method that uses Paymenthood and, optionally, map order states and the accepted currency.
 
 📖 Full step-by-step guide:
@@ -48,14 +49,35 @@ one project: the one you choose on the Paymenthood console.
    your projects (or create your first one) and confirm.
 3. The browser returns to the plugin settings, which now show **Connected to project** and the
    project's name, with the project ID, the live app ID and the sandbox app ID, and a card for
-   each app that opens its gateways on the console.
+   each app with its state, as the app's own key finds it: inactive while the project is unpaid
+   or closed, key refused, state unavailable while Paymenthood cannot be reached, else ready once
+   the app has a gateway or incomplete while it has none. The card opens the app's gateways (or
+   its billing) on the console.
+
+What a connect does: the console is asked for keys of the merchant API version 2
+(`/connect?…&apiVersion=2`); the one-minute code it returns and the secret the shop kept are
+traded for a key of each app's shop (`POST https://console-api.paymenthood.com/api/projects/{projectId}/connections`
+with `{"codeVerifier": "…", "apiVersion": 2}`), stored together with each shop's ID, the secret
+its events are signed with, and the site's address as the administrator's request that pressed
+**Connect** had it. The buyer's return address and the events address are made of Joomla's
+**Live Site** where it is an `https://` address, else of that address where it is one; never of
+the host a visitor's request names, nor of the one the console's callback names. Where neither
+is an `https://` address, no payment starts and no shop is subscribed, and the log says why. An
+answer that names one app ID for both apps is refused. Then each shop is subscribed to its
+payment events, with the shop's own key:
+`PUT …/api/apps/{appId}/shops/{shopId}/event-subscription` with the [events address](#events) and
+a new `Bearer` token for that app. A subscription Paymenthood refuses is told as an error, with no
+success message beside it, and is a step to redo: until a connect sets it, the checkout does not
+offer Paymenthood with that app, and the settings say so for it.
 
 Once connected, the settings also offer:
 
 - **Connect to another project** — runs the same steps again and replaces the connection.
   Choose the same project to get fresh keys for it.
-- **Disconnect** — removes the stored project, app IDs, keys and webhook secrets. The shop
-  takes no Paymenthood payments until it is connected again.
+- **Disconnect** — first ends both shops' event subscriptions, with each shop's key (an address
+  of none; one Paymenthood cannot be reached for does not stop it), then removes the stored
+  project, app IDs, keys, shop IDs and the events' secrets. The shop takes no Paymenthood
+  payments until it is connected again.
 
 Good to know:
 
@@ -65,73 +87,196 @@ Good to know:
 - Only a logged-in administrator who may edit plugins can connect or disconnect, and a connect
   must be finished within 15 minutes of pressing the button, in the same browser session.
 - Connecting does not change the **Sandbox Mode** switch.
-- The API keys and webhook secrets stay on the server. They are not part of the settings form,
+- The keys and the events' secrets stay on the server. They are not part of the settings form,
   so they are never printed into the page, and saving the plugin's other settings leaves them
   as they are.
-- A shop that was connected with an earlier version of the plugin stays connected after the
-  update. Earlier versions kept the keys among the form's settings; the plugin moves them to
-  their new place the first time it runs. Such a connection has no project name yet, so the
-  settings show the project ID in its place until the shop is connected again.
+- Tokens of the merchant API version 1, which this version does not use, are no connection:
+  one a version before 2.2.0 stored, or the one a version up to 2.0.13 left among the plugin's
+  settings. Until the shop is connected again it takes no Paymenthood payment and its checkout
+  does not offer Paymenthood; the settings show **Reconnect to Paymenthood** where the connection
+  is shown. Press it and choose the project: a connect, and a disconnect, remove the old values.
 
 ## Configuration
 
 - **Global** (*System → Plugins → Paymenthood*) — the project connection, sandbox/live toggle, supported-providers grid, and the log-file path.
 - **Per method** (*VirtueMart → Shop → Payment Methods*) — accepted currency and the VirtueMart order states mapped to success / pending / failed / refunded / cancelled.
+  Pending and Success mapped to the same status is not supported: the plugin tells an order
+  still waiting for its payment from a paid one by its status.
 
-## Webhook
+## Paymenthood's API
 
-Paymenthood calls the plugin server-to-server with an `Authorization: Bearer <secret>`
-header. A new secret is generated and registered for each app every time the shop is
-connected. Each webhook is also signed as the Standard Webhooks specification says
-(`webhook-id`, `webhook-timestamp`, `webhook-signature`), with the app's signing secret, which
-the shop receives when it connects.
+The plugin calls Paymenthood's [merchant API version 2](https://www.paymenthood.com/developer/v2/)
+at `https://merchant-api.paymenthood.com/v2/apps/{appId}`, with the key of the active app's
+shop (`Authorization: Bearer ph_live_…` or `ph_sandbox_…`); an order's payment is read with the
+key of the app it is of. Every call waits 10 seconds at most to connect and 30 seconds in all. A
+refusal is a problem (RFC 9457), logged by its status, code, detail and trace id; a key, a
+token, a signing secret, a buyer's proof or a checkout link that comes back in it, or in a
+transport error, is cut out first.
 
-The handler checks the token of the active app (sandbox or live), then the signature with that
-app's signing secret, and that it was made at most 5 minutes from the shop's clock. Only then
-does it read the webhook. One that fails gets HTTP 401 and changes nothing, and the log says
-why. It then re-checks the authoritative payment state with Paymenthood, and updates the order
-idempotently. Where a webhook can't reach the store (for example on localhost), the plugin
-falls back to a status re-check on the buyer's return page.
+- **Checkout** — the method is offered only where the active app's shop was subscribed to its
+  events at the connect, the plugin's table has every column this version binds and applies
+  payments with (an update adds them, `script.php`; where it could not, the settings say so and
+  saving a payment method adds them), and a gateway of the app takes the method's payment currency
+  (`GET /v2/apps/{appId}/payment-profiles?currency={code}`, asked once per request; gateways that
+  cannot be read take none).
+- **Pay** — the order's payment, `POST /v2/apps/{appId}/payments`: the order's ID as its
+  reference and as its order, the order's total in the method's payment currency (as `"12.50"`),
+  automatic capture, the customer (`USER-<VirtueMart user id>`, or `guest-<order ID>` for a guest,
+  the same at each try, with the bill-to names, e-mail, and telephone where it is in E.164) and
+  the buyer's return address. An order whose ID has more than nine digits gets no payment: its
+  events could not name it. Once the payment's reference, status and amount are the order's, it is
+  bound to the order under a short lock of the order's row: a row of the plugin's table with its
+  ID, its app and what the order is owed, on an order of a Paymenthood payment method that still
+  waits for its payment and is bound to no payment yet; in the same lock the order is marked
+  pending where its payment is still open. An order bound to another payment keeps it, and none is
+  gone on with for it; one bound to a payment of the other app (the mode switched since) or of an
+  earlier version gets no payment made at all; one paid, ended or moved to another payment method
+  meanwhile gets no write and no session. Then a checkout session of it,
+  `POST /v2/apps/{appId}/payments/{paymentId}/checkout-sessions`, whose link the buyer is sent to
+  where it is an absolute `https://` address; a binding or a pending status not written sends the
+  buyer nowhere. An order confirmed again goes on with its payment: the same request is answered with it,
+  and other input under its reference (`409 referenceConflict`) is read by the reference, unless
+  the payment found is of another total or reference. A payment captured already, or authorized
+  and being captured, sends the buyer to the return page. A currency no gateway of the app takes
+  tells the buyer "This store can't take payments in this currency right now."; an outcome that is
+  not known (no answer, a fault of Paymenthood's, a `200` or `201` with no payment of the order's
+  reference, status and amount in it, a status this version does not know, a session not made)
+  tells them "The payment page couldn't be opened. Please try again.", never that it failed.
+- **Read** — the order's bound payment by its ID, `GET /v2/apps/{appId}/payments/{paymentId}`
+  (the return page, an event; 5 seconds at most to connect and 10 in all, as the order waits on
+  it), and by its reference, `GET /v2/apps/{appId}/payments?referenceId={orderId}&pageSize=1` (an
+  order confirmed again, and the order's card in the administrator where none is recorded).
+- **The app's state** — `GET /v2/apps/{appId}`, for the settings' cards; an answer that does not
+  say whether the app is active is shown as unavailable, never as ready.
+- **Gateways and icons** — whether an app has a gateway (the settings' cards) and the checkout
+  list's provider icons come from the console API's anonymous list of the app's checkout methods
+  (`GET https://console-api.paymenthood.com/api/apps/{appId}/payment-profiles/payment-checkout-methods`),
+  empty for an app with no gateway, as version 2's list of gateways has no icons; the settings'
+  grid from its list of providers (`GET …/api/apps/providers`). No key is sent to either. The
+  checkout shows a provider's icon only where version 2's list of the gateways that take the
+  order's currency has that provider, and the card's where one of them takes cards.
 
-- VirtueMart passes every payment plugin's notifications to every payment plugin. One that
-  does not name a Paymenthood payment method (`pm`), such as an IPN of VirtueMart's PayPal, is
-  left alone: no answer, no status code, no log line.
-- A shop connected by an earlier version has no signing secret: its webhooks are checked by
-  their token alone, and the log says so for each. Connect again (**Connect to another
-  project**, then the same project) to fetch the secret.
-- A signing secret rotated at the Paymenthood console fails every webhook until the shop is
-  connected again the same way.
-- Keep the server's clock right: a webhook signed more than 5 minutes off is refused.
+A payment's state sets its order's status, as the order's own payment method maps them:
 
-## The buyer's pages
+| The payment (version 2) | The order |
+| --- | --- |
+| `captured` and `readyForFulfillment` | success (Confirmed), for an order still waiting for its payment, where the `capturedAmount` covers what the order is owed now in its currency; with none, or one short or in another currency, nothing |
+| `captured` and refunded in full (the `refundedAmount` weighed against the `capturedAmount`, both in the order's currency) | refunded |
+| `captured` with a lost `dispute` | failed |
+| `captured` with an open `dispute`, or a part refunded | a note in the order's history, once for each dispute and for each amount refunded; the status as it is |
+| `failed`, `expired` | failed, for an order still waiting for its payment |
+| `canceled` | cancelled, for an order still waiting for its payment |
+| `created`, `pending`, `authorized`; `captured` and held for review, with a refund on its way or an outcome a person checks, or refunded in another currency than the order's | nothing changes yet |
+| a `status` this version does not know, or none | nothing |
 
-The return page (the result card) and the cancel page take the order from their address. The
-addresses the plugin makes for the buyer also carry a proof: an HMAC of the order number and
-the order's own pass (VirtueMart's `order_pass`), keyed with the site's secret (`$secret` in
-Joomla's `configuration.php`). Both pages check it before anything else. Without it they show
-"This payment link is not valid. Please return to the shop." with HTTP 403, and do nothing with
-the order: no status synced or changed, no order shown, no cart emptied. A link made by an
-earlier version has no proof and is refused; the webhook still settles its order.
+Money counts only in version 2's form: a decimal string of digits with at most two decimals (no
+sign, no exponent, never a number) and a currency. The payment is read with the short timeout,
+outside any lock; then, under a short lock of the order's row, its binding, the revision it
+applied, what it is owed now (its total as the row has it, in the payment currency, as the pay
+step charges it; a shop whose payment currency is not its own converts at the rate of that
+moment) and its status are read again, and the change is decided there: an event and the
+buyer's return never both make it, and the buyer is told of it once. The payment must be the one
+bound to the order, of the order's reference. The order's row of the plugin's table keeps the
+state decided on each read it took (paid only where the capture covers the order) and that
+read's `revision`: a read older than it is never applied, so a stale capture never confirms an
+order whose refund or failure came later, and once one was applied, a read without a revision
+changes nothing. A confirmed, shipped or completed order is never set back to pending or
+confirmed. A note is marked written on the order's row only once VirtueMart's history holds it,
+read back by its comment. The order's comment names the gateway, its transaction ID and the
+payment's ID; the plugin's table keeps the payment's ID, its app, the gateway's transaction ID,
+the state decided and its revision, the notes written, and the payment (with no buyer's proof in
+it).
 
-The cancel page cancels only an order still in the method's pending status, never one paid,
-confirmed, refunded or cancelled already. A site whose secret is empty starts no Paymenthood
-payment, as none of its links could be proven.
+## Events
+
+At the connect, each app's shop is subscribed to its payment events at the shop's events
+address, VirtueMart's notify task marked as this plugin's:
+
+```text
+https://your-shop/index.php?option=com_virtuemart&view=vmplg&task=notify&tmpl=component&paymenthood_events=1
+```
+
+An event is a CloudEvent that names a payment (`payment.updated`), or a `test` event. It carries
+the `Bearer` token the connect gave its app's subscription, and is signed as the Standard
+Webhooks specification says (`webhook-id`, `webhook-timestamp`, `webhook-signature`) with the
+signing secret of its app's shop, which the shop receives when it connects.
+
+The handler finds the app by the token, then checks the signature with that app's signing
+secret, and that it was made at most 5 minutes from the shop's clock. Only then does it read the
+event: an `id`, a `specversion` of `1.0`, a `type` and a `source`, which must name that app; a
+payment's event must name its payment before anything is skipped. The live app's events act
+whatever the mode; the sandbox app's only while the store is in sandbox mode, so a test payment
+never confirms an order of a live store. It reads the payment back from Paymenthood with that
+app's key, takes the order its reference names, and applies the payment when it is the one bound
+to the order, all of it with the connection the event was authenticated with. Paymenthood sends
+any answer but `2xx` again, for about a day, so it answers:
+
+- `200` when the event was processed, and when the store will never act on it, logged as
+  skipped: a test event, a well-formed type the plugin does not act on, a sandbox event while the
+  store is live, a payment or an order that is none of this shop's (or an order paid with another
+  payment method), a payment that is not the one bound to the order, a payment in a status this
+  version does not know, or one read older than the revision the order applied;
+- `400` or `401` when it is malformed or not authenticated: a wrong token or signature (`401`), a
+  body that is no CloudEvent, names no payment, or whose source is not the token's app (`400`);
+- `5xx` when it may be taken later: an event that comes before the order was bound to its payment,
+  or a payment that could not be read (`503`); an answer that is no payment of the event's ID with
+  a reference, one of another reference than its order's, or one of no revision after the order
+  applied one (`502`); a connection, an order, its history or a payment row that could not be read
+  or written (`500`).
+
+Paymenthood sends events to an `https://` address alone. Where the connect could not subscribe an
+app's shop (for example on localhost, or on an `http://` address), the checkout does not offer
+Paymenthood with that app until a connect does: a payment whose events never reach the store
+would change its order only if the buyer came back.
+
+- VirtueMart passes every payment plugin's notifications to every payment plugin. One that does
+  not carry the events mark, such as an IPN of VirtueMart's PayPal, is left alone: no answer, no
+  status code, no log line.
+- No event is taken unsigned.
+- A signing secret rotated at the Paymenthood console fails every event until the shop is
+  connected again (**Connect to another project**, then the same project).
+- Keep the server's clock right: an event signed more than 5 minutes off is refused.
+
+## The return page
+
+The return page (the result card) takes the order from its address. The address the plugin
+makes for the buyer, of the site's public address, also carries a proof: an HMAC of the order
+number and the order's own pass (VirtueMart's `order_pass`), keyed with the site's secret
+(`$secret` in Joomla's `configuration.php`). The page checks it before anything else. Without it
+the page shows "This payment link is not valid. Please return to the shop." with HTTP 403, and
+does nothing with the order: no status synced or changed, no order shown, no cart emptied. A
+link made by an earlier version has no proof and is refused; the order's events still settle it.
+
+The page reads the order's bound payment and applies it as the events do, with the statuses of
+the order's own payment method. A lookup that tells nothing for sure (a failure, an empty answer,
+a status this version does not know, a read older than the one the order applied) is never acted
+on, and nothing is cancelled from it: the card shows the order as it is in the shop, paid (only
+where its payment was decided paid), ended or pending. Its **Sandbox** badge is the payment's: shown
+for a payment of the sandbox app. For a payment not paid yet, of an order still waiting for it,
+the card's **Continue Payment** is a new checkout session of it, made only at an app whose shop is
+subscribed to its events, and shown only where its link is an absolute `https://` address; where
+the payment cannot be read or no session is made, the card asks the buyer to try again. The cart
+is emptied once, on the order's first return as paid (the payment's row records it), never on a
+later visit, nor for a payment still open or one that could not be read. A site whose secret is
+empty starts no Paymenthood payment, as no return address could be proven.
 
 ## Log
 
 The plugin writes to `plg_vmpayment_paymenthood.php` in Joomla's log folder
 (*System → Global Configuration → Logging → Path to Log Folder*); the plugin settings show the
 full path. Joomla starts the file with a line that stops PHP, so a web server never serves its
-content. No key, secret or connect code is written to it. The call stack of an error is added
-only while Joomla's **Debug System** is on. The plain-text log that earlier versions wrote
-(`administrator/logs/plg_payment_paymenthood.log`) is deleted the first time the plugin logs.
+content. No key, secret, connect code or checkout link is written to it. The call stack of an
+error is added only while Joomla's **Debug System** is on. The plain-text log that earlier
+versions wrote (`administrator/logs/plg_payment_paymenthood.log`) is deleted the first time the
+plugin logs.
 
 ## Development
 
 The plugin's own checks run with plain PHP, with no Joomla:
 
-```
+```sh
 php tests/webhook-order-check.php
+php tests/connect-check.php
 php tests/asset-version-check.php
 php tests/manifest-check.php
 php tests/admin-theme-check.php
@@ -143,13 +288,56 @@ The admin cards (the connection, the providers and the order's PaymentHood card)
 
 ## Releasing
 
-A release raises `<version>` in `paymenthood.xml` and the table above, tags the commit `v<version>` and attaches the plugin's zip, `paymenthood-virtuemart.zip`, to its GitHub release; the zip is the tagged files without `tests/`:
+A release raises `<version>` in `paymenthood.xml` and the table above, adds its entry at the head of the version history below, tags the commit `v<version>` and attaches the plugin's zip, `paymenthood-virtuemart.zip`, to its GitHub release; the zip is the tagged files without `tests/`:
 
-```
+```sh
 git archive --format=zip -o paymenthood-virtuemart.zip v<version> -- . ':(exclude).git*' ':(exclude)tests'
 ```
 
-Joomla learns of the release from the update server the manifest names, <https://www.paymenthood.com/updates/joomla/plg_vmpayment_paymenthood.xml>. The website builds it from `_data/integrations/virtuemart.yml`: the release raises `software.version` there and puts the zip's SHA-256 in `joomla_update.sha256`, which Joomla checks before it installs the update. `php tests/manifest-check.php` fails when the manifest names another update server, or when the README's table and the manifest differ.
+Joomla learns of the release from the update server the manifest names, <https://www.paymenthood.com/updates/joomla/plg_vmpayment_paymenthood.xml>. The website builds it from `_data/integrations/virtuemart.yml`: the release raises `software.version` there and puts the zip's SHA-256 in `joomla_update.sha256`, which Joomla checks before it installs the update. `php tests/manifest-check.php` fails when the manifest names another update server, or when the README's table or the head of its version history and the manifest differ.
+
+## Version history
+
+### 2.2.0 (2026-12-02)
+
+- The plugin calls Paymenthood's merchant API version 2 alone: a payment and its checkout session
+  in place of the hosted page, the app's state from `GET /v2/apps/{appId}`. Every call waits 10
+  seconds at most to connect and 30 seconds in all.
+- The connect asks for keys of version 2 (`apiVersion=2`), keeps each app's shop ID and the site's
+  address as the administrator's request that started it had it (Joomla's Live Site is used only
+  where it is an `https://` address), and subscribes each shop to its payment events at the shop's
+  events address, in place of each payment's webhook address. A subscription refused is told as an
+  error, and the checkout does not offer Paymenthood with that app until a connect sets it. A
+  disconnect ends both subscriptions first.
+- One payment per order: bound to the order under the order row's lock once its reference, status
+  and amount are the order's, it is the one payment whose events and returns change the order; an
+  order bound to one takes no other.
+- Events are CloudEvents, checked by their app's token and Standard Webhooks signature (no event
+  is taken unsigned), each read back from Paymenthood with the key of the app it names; the
+  sandbox app's act only in sandbox mode. One the store will never act on is answered `200`,
+  skipped; a malformed or unauthenticated one `400`/`401`; one that may be taken later `5xx`, so
+  Paymenthood sends it again.
+- A payment's state sets its order's status as the table above has it, read with a short timeout
+  and applied under a short lock of the order's row, forward only: a read older than the revision
+  the order applied is never applied, nor one of no revision once one was; a capture confirms only
+  an order still waiting for its payment, and only where its captured amount covers what the order
+  is owed now, in strict money of the order's currency; an open dispute or a part refunded is a
+  note, once for each dispute and each amount, marked written once VirtueMart's history holds it;
+  a status this version does not know changes nothing.
+- An install or an update adds the plugin table's new columns itself (`script.php`): VirtueMart
+  adds them only when a payment method is saved. Until the table has them, the checkout does not
+  offer Paymenthood, and the settings say why.
+- The return page empties the cart once, on the order's first return as paid; its Sandbox badge
+  is the payment's app's; a checkout link is used only where it is an `https://` address.
+- The buyer pays the order's total in the method's payment currency, as the plugin's table
+  records it; the checkout offers Paymenthood only where a gateway takes that currency.
+- The buyer is told when the store takes no payment in the order's currency, and asked to try
+  again when the payment page could not be opened; the cart is emptied once the order is paid.
+- Tokens of version 1 anywhere (a connection of an earlier version, or one left among the
+  settings of a version up to 2.0.13) show **Reconnect to Paymenthood**, and take no payment.
+- The cancel page goes: Paymenthood never sent a buyer there. The console's links open its
+  current pages: an app's gateways, its billing, and the order's payment by its ID. The payment
+  method's unused sandbox setting goes.
 
 ## Support
 

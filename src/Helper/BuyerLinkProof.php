@@ -1,11 +1,11 @@
 <?php
 /**
- * Paymenthood Buyer Link Proof
+ * PaymentHood Buyer Link Proof
  *
- * The proof that an address the plugin made for an order's buyer (the return page, the cancel) is that buyer's: the
+ * The proof that an address the plugin made for an order's buyer (the return page) is that buyer's: the
  * HMAC-SHA256, in hex, of "paymenthood-order|{order number}|{order pass}", keyed with the Joomla site's own secret.
  * VirtueMart has no such proof of its own. Without the site's secret nobody can make one, and one made for an order
- * proves nothing for another, so an order number alone shows, syncs or cancels nothing. The order pass is
+ * proves nothing for another, so an order number alone shows or syncs nothing. The order pass is
  * VirtueMart's own secret of the order: with it in, even a site secret that got out makes no proof by itself.
  *
  * Pure: no I/O, no globals. tests/webhook-order-check.php checks it outside Joomla.

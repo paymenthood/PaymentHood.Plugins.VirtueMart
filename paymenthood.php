@@ -1,38 +1,57 @@
 <?php
 /**
- * Paymenthood Payment Plugin for VirtueMart
+ * PaymentHood Payment Plugin for VirtueMart
  *
  * VirtueMart vmpayment-group plugin (extends vmPSPlugin). Appears in
  * VirtueMart -> Shop -> Payment Methods and handles the hosted-redirect
  * checkout flow.
  *
- * Redirect approach (plgVmConfirmedOrder):
- *   After storing the plugin-table row, we create the hosted-payment session
- *   via the API and redirect the buyer to the returned hosted page using a
- *   server-side $app->redirect($redirectUrl). The cart is preserved
- *   (_confirmDone/_dataValidated = false + setCartIntoSession) so VirtueMart
- *   does NOT finalise/empty it before the buyer pays. The order is marked
- *   "pending" (status_pending) before the redirect; the authoritative status
- *   change happens on return (plgVmOnPaymentResponseReceived) and via the
- *   webhook (plgVmOnPaymentNotification), both of which re-verify with the API.
- *   The return and cancel addresses carry the proof that whoever opens them is
- *   the order's buyer (Helper\BuyerLinkProof); both pages check it before
- *   anything else, and without it do nothing with the order.
+ * Every call goes to PaymentHood's merchant API version 2
+ * (https://www.paymenthood.com/developer/v2/), with the key of the active
+ * app's shop (Service\ApiClient). A shop connected before 2.2.0 holds tokens
+ * of version 1, which no call is made with: it counts as not connected until
+ * an admin connects it again.
  *
- * Webhook/notify approach:
- *   VirtueMart's native task=notify (view=vmplg) maps to
- *   plgVmOnPaymentNotification(), for every payment plugin: a notify that names
- *   no Paymenthood method (pm) is another plugin's, and is left alone. Ours
- *   always names it. The webhook is Bearer-token validated against
- *   the active app's webhook_secret, then its Standard Webhooks signature is
- *   checked with that app's signing secret (Helper\WebhookSignature); only then
- *   is its body (php://input JSON) read. The order is resolved via referenceId,
- *   the payment is RE-VERIFIED against the API, and the order status is updated
- *   idempotently with updateStatusForOneOrder. This replaces the old com_ajax
- *   webhook endpoint.
+ * Redirect approach (plgVmConfirmedOrder):
+ *   The order's payment is made (POST /v2/apps/{appId}/payments, the order id
+ *   as its reference) and, once its reference, its status and its amount are
+ *   the order's, bound to the order under a short lock of the order's row: a
+ *   row of the plugin table with its id and its app, on an order of this
+ *   plugin's method still waiting for its payment and bound to no payment yet,
+ *   marked "pending" (status_pending) in the same lock where its payment is
+ *   still open. It is the one payment whose events and returns change the
+ *   order, and an order bound to one takes no other. Then a checkout session of
+ *   it, and the buyer is sent to the session's https:// link with a server-side
+ *   $app->redirect(). The cart is preserved (_confirmDone/_dataValidated = false
+ *   + setCartIntoSession) so VirtueMart does NOT finalise/empty it before the
+ *   buyer pays. The authoritative status change happens on return
+ *   (plgVmOnPaymentResponseReceived) and through the shop's events
+ *   (plgVmOnPaymentNotification): both read the order's payment from its app
+ *   with a short timeout, outside any lock, then apply it under a short lock of
+ *   the order's row, never from a read older than the one applied before,
+ *   forward only. The return address, made of the site's public https://
+ *   address, carries the proof that whoever opens it is the order's buyer
+ *   (Helper\BuyerLinkProof); the page checks it before anything else, and
+ *   without it does nothing with the order.
+ *
+ * Events approach:
+ *   At the connect, each app's shop is subscribed to its payment events at
+ *   VirtueMart's task=notify (view=vmplg), marked as this plugin's
+ *   (ConnectService::EVENTS_PARAM). VirtueMart sends a notify to every payment
+ *   plugin: one without the mark is another plugin's, and is left alone. An
+ *   event is a CloudEvent naming a payment. Its Bearer token names the app
+ *   whose subscription carries it; its Standard Webhooks signature is checked
+ *   with that app's signing secret (Helper\WebhookSignature); only then is its
+ *   body read, and its source must name that app (the sandbox app's events act
+ *   only while the shop is in sandbox mode, the live app's always). The payment
+ *   is read back from the API with that app's key, its reference names the
+ *   order, and when it is the payment bound to the order, it is applied: the
+ *   order's status is updated with updateStatusForOneOrder, under a short lock
+ *   of the order's row, forward only, with the connection the event was
+ *   authenticated with.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
- * @copyright 2024-2026 Paymenthood
+ * @copyright 2024-2026 OmegaHood LLC
  */
 
 defined('_JEXEC') or die();
@@ -41,20 +60,30 @@ use Joomla\CMS\Factory;
 use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AdminTheme;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentTable;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\WebhookSignature;
 
 class plgVmPaymentPaymenthood extends vmPSPlugin
 {
-    const PANEL_URL           = 'https://console.paymenthood.com';
-    const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
-    const PAYMENT_API_URL     = 'https://merchant-api.paymenthood.com';
+    /** The largest order id a payment is made for: its reference, which an event names its order by, has nine digits at most. */
+    const MAX_ORDER_ID = 999999999;
 
     /** @var array|null Cached active credentials (from global #__extensions params) */
     private $activeCredentials = null;
+
+    /** @var array|null The plugin's settings and connection, as read once per request (ConnectionStore::read()) */
+    private $settings = null;
+
+    /** @var array<string, array> Per-request cache: the active app's gateways that take a currency (version 2's list) */
+    private $currencyCache = [];
+
+    /** @var array|null|false Per request: the plugin table's missing columns (Helper\PaymentTable), false before asked */
+    private $missingColumns = false;
 
     /** @var array|null Per-request cache of the checkout-methods API response */
     private $checkoutMethodsCache = null;
@@ -82,7 +111,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     public function getVmPluginCreateTableSQL()
     {
-        return $this->createTableSQL('Paymenthood Table');
+        return $this->createTableSQL('PaymentHood Table');
     }
 
     function getTableSQLFields()
@@ -101,8 +130,19 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             'cost_percent_total'          => 'decimal(10,2)',
             'tax_id'                      => 'smallint(1)',
             'paymenthood_payment_id'      => 'varchar(64)',
+            // The app the payment is of: the order's one payment is its id at this app. (A table made before 2.2.0 gets
+            // this column and the three below from the update itself, script.php, or when a payment method is saved:
+            // Helper\PaymentTable::ADDED_COLUMNS.)
+            'paymenthood_app_id'          => 'varchar(64)',
             'paymenthood_transaction_id'  => 'varchar(128)',
+            // The state decided on the payment's last read applied to the order, and that read's revision: no older
+            // revision is applied after it.
             'paymenthood_payment_state'   => 'varchar(32)',
+            'paymenthood_revision'        => 'varchar(32)',
+            // The notes written in the order's history, by their kind, with what each said (JSON): each is written once.
+            'paymenthood_notes'           => 'varchar(255)',
+            // When the cart was emptied, on the order's first return as paid: never again on a later visit.
+            'paymenthood_cart_emptied'    => 'varchar(32)',
             'paymenthood_fullresponse'    => 'text',
         );
 
@@ -252,7 +292,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /**
      * Branded payment-method row for the checkout selection list.
      * The base renderer prints only the bare element name ("paymenthood"); this
-     * shows the Paymenthood logo + a friendly title + a short description, using
+     * shows the PaymentHood logo + a friendly title + a short description, using
      * inline styles so it renders without a frontend stylesheet. The merchant can
      * still override the title/description via the method's Payment Name / Description.
      */
@@ -271,19 +311,20 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $configuredName = isset($plugin->payment_name) ? trim((string) $plugin->payment_name) : '';
         $title = ($configuredName !== '' && strtolower($configuredName) !== 'paymenthood')
             ? $configuredName
-            : 'Paymenthood';
+            : 'PaymentHood';
         $titleEsc = htmlspecialchars($title, ENT_QUOTES, 'UTF-8');
 
         $configuredDesc = isset($plugin->payment_desc) ? trim((string) $plugin->payment_desc) : '';
         $desc = $configuredDesc !== ''
             ? $configuredDesc
-            : "You'll be redirected to Paymenthood to complete your payment.";
+            : "You'll be redirected to PaymentHood to complete your payment.";
         $descEsc = htmlspecialchars($desc, ENT_QUOTES, 'UTF-8');
 
         // Live provider icons (credit card + connected providers) — only in the
-        // frontend checkout list, never when the name is stored at confirm time.
+        // frontend checkout list, never when the name is stored at confirm time,
+        // and only of the gateways that take the method's payment currency.
         $iconsHtml = ($this->renderProviderIcons && !$this->needsSetup())
-            ? $this->renderCheckoutMethodIcons()
+            ? $this->renderCheckoutMethodIcons($this->gatewaysFor($plugin))
             : '';
 
         // Sandbox badge — shown only when the active environment is sandbox; never in live.
@@ -304,9 +345,9 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         return '<span class="vmpayment_name ph-pay-method" '
             . 'style="position:relative;display:block;width:100%;'
             . 'box-sizing:border-box;text-align:left;line-height:1.35">'
-            // Paymenthood logo — pinned to the top-right of the card, on a white plate of its own: it is drawn
+            // PaymentHood logo — pinned to the top-right of the card, on a white plate of its own: it is drawn
             // for a white ground, and the site template may be dark.
-            . '<img src="' . $logoEsc . '" alt="Paymenthood" '
+            . '<img src="' . $logoEsc . '" alt="PaymentHood" '
             . 'style="position:absolute;top:0;right:0;height:22px;width:auto;max-width:110px;'
             . 'object-fit:contain;opacity:.85;padding:2px 6px;border-radius:4px;background:#fff">'
             // Title + description: pad right so the text clears the absolute logo.
@@ -331,12 +372,26 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
      * type (application/octet-stream); a tiny one-time JS helper re-wraps them as
      * image/svg+xml blobs so the <img> tags render. Icons are non-critical: any
      * failure renders nothing rather than blocking checkout.
+     *
+     * The console's list is the app's, of any currency: a tile is shown only where
+     * version 2's list of the gateways that take the order's currency ($gateways)
+     * allows it, a provider's by its provider type, the card's where one of them
+     * takes cards (paymentMethodType CreditCard).
      */
-    private function renderCheckoutMethodIcons(): string
+    private function renderCheckoutMethodIcons(array $gateways): string
     {
         $methods = $this->getCheckoutMethods();
-        if (empty($methods)) {
+        if (empty($methods) || $gateways === []) {
             return '';
+        }
+
+        $providers = [];
+        $cards     = false;
+        foreach ($gateways as $gateway) {
+            if (is_string($gateway['providerType'] ?? null) && $gateway['providerType'] !== '') {
+                $providers[strtolower($gateway['providerType'])] = true;
+            }
+            $cards = $cards || (is_string($gateway['paymentMethodType'] ?? null) && strcasecmp($gateway['paymentMethodType'], 'CreditCard') === 0);
         }
 
         $tiles = '';
@@ -347,7 +402,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $checkoutMethod = (string) ($group['checkoutMethod'] ?? '');
             $items          = $group['paymentCheckoutMethodItems'] ?? [];
 
-            if ($checkoutMethod === 'CreditCard') {
+            if ($checkoutMethod === 'CreditCard' && $cards) {
                 $tiles .= '<span class="ph-pm-cc" title="Credit/Debit Card">'
                     . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="18"'
                     . ' fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
@@ -363,6 +418,11 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                     }
                     $iconUrl = (string) ($provider['iconUri1'] ?? $provider['iconUri2'] ?? '');
                     $name    = (string) ($provider['provider'] ?? '');
+
+                    // A provider none of whose gateways takes the order's currency is not shown.
+                    if (!isset($providers[strtolower($name)])) {
+                        continue;
+                    }
 
                     // XSS guard: only allow https:// or data:image/ icon URLs.
                     if ($iconUrl === ''
@@ -399,8 +459,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return $this->checkoutMethodsCache = [];
         }
 
-        $methods = $this->api()->fetchCheckoutMethods();
-        return $this->checkoutMethodsCache = is_array($methods) ? $methods : [];
+        // The console's own list: version 2's list of gateways has no icons and no checkout groups.
+        return $this->checkoutMethodsCache = $this->api()->fetchCheckoutMethods() ?? [];
     }
 
     /**
@@ -486,13 +546,38 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $orderNumber  = (string) $orderBT->order_number;
         $methodId     = (int) $orderBT->virtuemart_paymentmethod_id;
 
-        if ($orderId < 1 || $this->needsSetup()) {
+        $notTaken = $this->whyNoPayment();
+
+        if ($orderId < 1 || $notTaken !== '') {
+            if ($orderId > 0 && !$this->needsSetup()) {
+                $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - ' . $notTaken, 'warning', 'pay.setup');
+            }
             vmInfo(vmText::_('VMPAYMENT_PAYMENTHOOD_NOT_CONFIGURED'));
             return false;
         }
 
-        // The proof that the return and cancel pages are opened by this order's buyer. Without one no address for
-        // the buyer can be made, so no payment is started: the pages would refuse every return.
+        // The order's id is the payment's reference, which an event finds the order by: nine digits at most, which any PHP's
+        // integer holds. An order of a larger id gets no payment its events could ever settle.
+        if ($orderId > self::MAX_ORDER_ID) {
+            $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - its id has more than nine digits, which no'
+                . ' event of its payment could name', 'error', 'pay.reference');
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+            return false;
+        }
+
+        $creds = $this->getActiveCredentials();
+
+        // The return address carries the buyer's proof, so it is made of the site's public https:// address alone, never of
+        // the host this request names, which a visitor chooses.
+        if ($creds['site_url'] === '') {
+            $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - ' . ConnectService::whyNoSiteUrl($this->settings()['connection']),
+                'error', 'pay.origin');
+            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+            return false;
+        }
+
+        // The proof that the return page is opened by this order's buyer. Without one no address for the buyer can
+        // be made, so no payment is started: the page would refuse every return.
         $proof = BuyerLinkProof::make($orderNumber, (string) ($orderBT->order_pass ?? ''), $this->siteSecret());
         if ($proof === null) {
             $this->log(
@@ -508,43 +593,26 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return false;
         }
 
-        // Currency resolution (for plugin-table storage + email).
+        // The amount and the currency the buyer pays: the order's total in the method's payment currency, as VirtueMart's
+        // own payment plugins charge it, and as the plugin-table row records it. (order_total is in the vendor's currency.)
+        $due = $this->amountDue($this->_currentMethod, $orderBT->order_total, $orderBT->payment_currency_id);
         $this->getPaymentCurrency($this->_currentMethod, $orderBT->payment_currency_id);
-        $currency_code_3 = shopFunctions::getCurrencyByID($this->_currentMethod->payment_currency, 'currency_code_3');
+        $currency_code_3 = $due['currency'];
         $email_currency  = $this->getEmailCurrency($this->_currentMethod);
 
         $payment_name = $this->renderPluginName($this->_currentMethod, $order);
 
-        // ── Build VM "view=vmplg" URLs ──────────────────────────────────────
+        // ── The buyer's return address (view=vmplg) ─────────────────────────
         $Itemid    = (int) vRequest::getInt('Itemid', 0);
-        $siteBase  = Uri::root();
-
-        $returnUrl = $siteBase . 'index.php?option=com_virtuemart&view=vmplg&task=pluginresponsereceived'
+        $returnUrl = $creds['site_url'] . 'index.php?option=com_virtuemart&view=vmplg&task=pluginresponsereceived'
             . '&on=' . urlencode($orderNumber) . '&pm=' . $methodId . '&Itemid=' . $Itemid;
 
-        $notifyUrl = $siteBase . 'index.php?option=com_virtuemart&view=vmplg&task=notify&tmpl=component'
-            . '&on=' . urlencode($orderNumber) . '&pm=' . $methodId;
+        $this->log('plgVmConfirmedOrder: order ' . $orderId . ' (' . $orderNumber . ') | returnUrl=' . $returnUrl, 'info', 'pay.entry');
 
-        $cancelUrl = $siteBase . 'index.php?option=com_virtuemart&view=vmplg&task=pluginUserPaymentCancel'
-            . '&on=' . urlencode($orderNumber) . '&pm=' . $methodId . '&Itemid=' . $Itemid;
-
-        // Log the webhook URL we hand to Paymenthood — if it is http:// (behind an
-        // HTTPS tunnel that doesn't forward the scheme) the gateway's webhook POST
-        // may fail to be delivered, which is the first thing to check if no webhook
-        // ever arrives. Enable Joomla's "Force HTTPS = Entire Site" to fix the scheme.
-        $this->log(
-            'plgVmConfirmedOrder: order ' . $orderId . ' (' . $orderNumber . ') | webhookUrl=' . $notifyUrl
-                . ' | returnUrl=' . $returnUrl,
-            'info',
-            'pay.entry'
-        );
-
-        // Only now, after the log line: the proof is never written to the log. The webhook address carries none,
-        // as every webhook is signed.
+        // Only now, after the log line: the proof is never written to the log.
         $returnUrl .= '&' . BuyerLinkProof::PARAM . '=' . $proof;
-        $cancelUrl .= '&' . BuyerLinkProof::PARAM . '=' . $proof;
 
-        // ── Build the hosted-payment payload ────────────────────────────────
+        // ── The order's payment ─────────────────────────────────────────────
         $vmOrder = $this->loadVmOrder($orderId);
         if (!$vmOrder) {
             $this->log('plgVmConfirmedOrder: could not load order ' . $orderId, 'error', 'pay.load');
@@ -552,78 +620,228 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return false;
         }
 
-        $payload = $this->buildHostedPaymentPayload($vmOrder, $returnUrl, $notifyUrl, $cancelUrl);
-        if ($payload === null) {
+        $request = $this->buildPaymentRequest($vmOrder, (float) $due['value'], $currency_code_3, $returnUrl);
+        if ($request === null) {
             $this->log('plgVmConfirmedOrder: order amount is zero, order ' . $orderId, 'warning', 'pay.amount');
             vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
             return false;
         }
 
-        $redirectUrl = $this->api()->createHostedPayment($payload);
-
-        if ($redirectUrl === 'APP_INACTIVE') {
-            $this->log('plgVmConfirmedOrder: app inactive, order ' . $orderId, 'warning', 'pay.create');
-            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_SERVICE_UNAVAILABLE_MSG'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+        // One payment per order: an order bound to a payment of another app (the store's mode switched since), or to one
+        // an earlier version made, takes no other, so none is made for it.
+        try {
+            $bound = $this->recordedPayment($orderId);
+        } catch (\Throwable $e) {
+            $this->logFailure('pay.record', 'plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - its payment row could not be read', $e);
+            $this->refusePayment('uncertain');
             return false;
         }
 
-        if ($redirectUrl === 'ALREADY_PAID') {
-            // Already paid: skip redirect, send the buyer to the return handler.
+        if ($bound !== null && $bound['app_id'] !== $creds['app_id']) {
+            $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - it is bound to payment ' . $bound['payment_id']
+                . ($bound['app_id'] !== '' ? ' of another app' : ', which an earlier version made') . ', and takes no other', 'warning', 'pay.record');
+            $this->refusePayment('failed');
+            return false;
+        }
+
+        $api     = $this->api();
+        $payment = $this->orderPayment($api, $request, $orderId);
+
+        if (!is_array($payment)) {
+            $this->refusePayment($payment);
+            return false;
+        }
+
+        // The payment passed its rules (the order's reference, a status this version knows, the order's amount): only now
+        // is it bound to the order, under the order row's lock, with the order marked pending there where its payment is
+        // still open, before the buyer goes anywhere. It is the one payment whose events and returns change the order.
+        $status  = (string) $payment['status'];
+        $binding = $this->bindPayment($orderBT, $methodId, $creds['app_id'], $payment, [
+            'payment_name'        => $payment_name,
+            'payment_currency'    => $currency_code_3,
+            'email_currency'      => $email_currency,
+            'payment_order_total' => $due['value'],
+        ]);
+
+        if ($binding !== 'bound' && !($binding === 'not_awaiting' && $status === 'captured')) {
+            $this->log(
+                'plgVmConfirmedOrder: the buyer is not sent to pay order ' . $orderId . ' - ' . [
+                    'another'      => 'it is bound to another payment than ' . $payment['paymentId'] . ', and takes no other',
+                    'not_ours'     => 'it is no longer paid with a PaymentHood payment method',
+                    'not_awaiting' => 'it no longer waits for its payment (its status is past it, or it ended)',
+                    'failed'       => 'its payment ' . $payment['paymentId'] . ' could not be bound to it, or the order marked pending',
+                ][$binding],
+                'error',
+                'pay.record'
+            );
+            // A write not known to have happened is no refusal: the buyer may try again.
+            $this->refusePayment($binding === 'failed' ? 'uncertain' : 'failed');
+            return false;
+        }
+
+        if ($status === 'captured') {
+            // Paid already (the order confirmed again before its payment's event came): the buyer goes to the order's
+            // return page, which shows it, and no pending status is written over a paid order.
             $redirectUrl = $returnUrl;
-        }
+        } elseif ($status === 'created' || $status === 'pending') {
+            // Its checkout session: the link is the buyer's secret, never logged, and only ever an https:// page.
+            $session     = $api->createCheckoutSession((string) $payment['paymentId']);
+            $redirectUrl = ApiClient::checkoutUrl($session);
 
-        if ($redirectUrl === null || $redirectUrl === '') {
-            $this->log('plgVmConfirmedOrder: createHostedPayment returned empty, order ' . $orderId, 'error', 'pay.create');
-            vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+            if ($redirectUrl === '') {
+                $this->log('plgVmConfirmedOrder: no checkout session for order ' . $orderId . ' (none made, or its link is no https:// address)',
+                    'error', 'pay.session');
+                $this->refusePayment(ApiClient::isAppInactive($session) ? 'inactive' : 'uncertain');
+                return false;
+            }
+        } elseif ($status === 'authorized') {
+            // Being captured: not paid yet, and it takes no new session. The return page shows it as pending.
+            $redirectUrl = $returnUrl;
+        } else {
+            // Failed, canceled or expired: the order's reference names a payment that has ended, and is taken by no
+            // other. Its event ends the order.
+            $this->log("plgVmConfirmedOrder: no payment started for order {$orderId} - its payment has ended ({$status})", 'warning', 'pay.create');
+            $this->refusePayment('failed');
             return false;
         }
 
-        // ── Re-verify to capture the payment id for the plugin-table row ────
-        $apiPayment = $this->api()->getPaymentByReference((string) $orderId);
-        $phPaymentId  = is_array($apiPayment) ? (string) ($apiPayment['paymentId'] ?? '') : '';
-        $paymentState = is_array($apiPayment) ? strtolower((string) ($apiPayment['paymentState'] ?? 'created')) : 'created';
-
-        // ── Store the plugin-table row ──────────────────────────────────────
-        $totalInPaymentCurrency = vmPSPlugin::getAmountInCurrency($orderBT->order_total, $this->_currentMethod->payment_currency);
-
-        $dbValues = array();
-        $dbValues['order_number']                = $orderNumber;
-        $dbValues['payment_name']                = $payment_name;
-        $dbValues['virtuemart_paymentmethod_id'] = $methodId;
-        $dbValues['cost_per_transaction']        = $this->_currentMethod->cost_per_transaction;
-        $dbValues['cost_min_transaction']        = isset($this->_currentMethod->cost_min_transaction) ? $this->_currentMethod->cost_min_transaction : 0;
-        $dbValues['cost_percent_total']          = $this->_currentMethod->cost_percent_total;
-        $dbValues['payment_currency']            = $currency_code_3;
-        $dbValues['email_currency']              = $email_currency;
-        $dbValues['payment_order_total']         = $totalInPaymentCurrency['value'];
-        $dbValues['tax_id']                      = $this->_currentMethod->tax_id;
-        $dbValues['paymenthood_payment_id']      = $phPaymentId;
-        $dbValues['paymenthood_payment_state']   = $paymentState !== '' ? $paymentState : 'created';
-        $dbValues['paymenthood_fullresponse']    = is_array($apiPayment) ? json_encode($apiPayment) : '';
-        $this->storePSPluginInternalData($dbValues);
-
-        // ── Mark the order pending ──────────────────────────────────────────
-        $pendingStatus = $this->getStatusCode('pending', 'P');
-        $modelOrder    = VmModel::getModel('orders');
-        $orderUpdate = array(
-            'order_status'      => $pendingStatus,
-            'customer_notified' => 0,
-            'comments'          => 'Awaiting Paymenthood payment.',
-        );
-        $modelOrder->updateStatusForOneOrder($orderId, $orderUpdate, false);
-
-        // ── Preserve the cart and redirect the buyer to the hosted page ─────
+        // ── Preserve the cart and redirect the buyer to the checkout ────────
         // 2 = don't delete the cart, don't send email and don't redirect (VM-side).
         $cart->_confirmDone   = false;
         $cart->_dataValidated = false;
         $cart->setCartIntoSession();
 
-        $this->log('plgVmConfirmedOrder: redirecting order ' . $orderId . ' to hosted page', 'info', 'pay.redirect');
+        $this->log(
+            'plgVmConfirmedOrder: redirecting order ' . $orderId . ' to ' . ($redirectUrl === $returnUrl ? 'its return page' : 'its checkout'),
+            'info',
+            'pay.redirect'
+        );
 
         $app = Factory::getApplication();
         $app->redirect($redirectUrl);
 
         return true;
+    }
+
+    /**
+     * The order's payment: made now, or, where the order's reference names one already, that one. Returns the payment
+     * (version 2's: of the order's reference, in a status this version knows, of the order's amount), or why there is
+     * none: 'inactive' (the app's project is unpaid or closed), 'currency' (no gateway of the app takes it), 'uncertain'
+     * (no answer, or one that tells nothing: the buyer may try again), or 'failed'.
+     *
+     * @return array|string
+     */
+    private function orderPayment(ApiClient $api, array $request, int $orderId)
+    {
+        $reply = $api->createPayment($request);
+
+        // 201 a new payment; 200 the order's own, its request sent again with the same input. Any other body of a 200 or a
+        // 201 (none, null, not the order's payment, a status not known) tells nothing: the outcome is not known.
+        if ($reply['status'] === 201 || $reply['status'] === 200) {
+            if (self::isPaymentOf($reply['json'], $request['referenceId']) && self::statusKnown($reply['json'])
+                && self::sameMoney($reply['json']['amount'] ?? null, $request['amount'])) {
+                return $reply['json'];
+            }
+
+            $this->log(
+                'plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - PaymentHood answered ' . $reply['status']
+                    . ' with no payment of the order\'s reference, status and amount to go on with',
+                'error',
+                'pay.create'
+            );
+            return 'uncertain';
+        }
+
+        if ($reply['status'] === 409 && ApiClient::problem($reply)['code'] === 'referenceConflict') {
+            // The order was confirmed before, with other input: its payment is the one to go on with, unless the order's
+            // total changed since. A payment of another amount is never taken for the order: its buyer would pay what the
+            // order no longer costs.
+            $payment = $api->findPayment($request['referenceId']);
+
+            if ($payment === null) {
+                $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - its reference names a payment that could not be read', 'error', 'pay.create');
+                return 'uncertain';
+            }
+
+            if (!self::isPaymentOf($payment, $request['referenceId']) || !self::sameMoney($payment['amount'] ?? null, $request['amount'])) {
+                $this->log(
+                    'plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - the payment its reference names is not'
+                        . ' one of the order\'s total (made before the order\'s total changed), or not of its reference',
+                    'error',
+                    'pay.create'
+                );
+                return 'failed';
+            }
+
+            if (!self::statusKnown($payment)) {
+                $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - its payment ' . $payment['paymentId']
+                    . ' has a status this version does not know', 'error', 'pay.create');
+                return 'uncertain';
+            }
+
+            $this->log('plgVmConfirmedOrder: order ' . $orderId . ' has its payment already, which it goes on with', 'info', 'pay.create');
+            return $payment;
+        }
+
+        if (ApiClient::isAppInactive($reply)) {
+            $this->log('plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - the app is inactive (its project is unpaid or closed)', 'warning', 'pay.create');
+            return 'inactive';
+        }
+
+        if (ApiClient::isCurrencyRefusal($reply)) {
+            $this->log(
+                'plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - no gateway of the ' . $this->getActiveCredentials()['mode']
+                    . ' app takes ' . $request['amount']['currency'] . ': connect one that does in the PaymentHood console',
+                'error',
+                'pay.create'
+            );
+            return 'currency';
+        }
+
+        // No answer, a fault of PaymentHood's, or too many requests: nothing is known to have failed.
+        $uncertain = $reply['status'] === 0 || $reply['status'] === 429 || $reply['status'] >= 500;
+
+        $this->log(
+            'plgVmConfirmedOrder: no payment started for order ' . $orderId . ' - PaymentHood '
+                . ($uncertain ? 'gave no answer to go on with' : 'refused it') . ' (' . ApiClient::describe($reply) . ')',
+            'error',
+            'pay.create'
+        );
+
+        return $uncertain ? 'uncertain' : 'failed';
+    }
+
+    /**
+     * Tell the buyer, and a shop manager, why no payment page opens. $why: orderPayment()'s answer, or 'uncertain'. An
+     * outcome that is not known (a timeout, a lost answer, a session not made) is never told as a failure: the buyer
+     * tries again, for the same order.
+     */
+    private function refusePayment(string $why): void
+    {
+        switch ($why) {
+            case 'inactive':
+                vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_SERVICE_UNAVAILABLE_MSG'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+                return;
+
+            case 'currency':
+                vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_CURRENCY_NOT_TAKEN_MANAGER'), 'VMPAYMENT_PAYMENTHOOD_CURRENCY_NOT_TAKEN');
+                return;
+
+            case 'uncertain':
+                vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAGE_NOT_OPENED'), 'VMPAYMENT_PAYMENTHOOD_PAGE_NOT_OPENED');
+                return;
+
+            default:
+                vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
+        }
+    }
+
+    /** Whether a payment's money object is the request's: the same amount, as a strict decimal string, in the same currency. */
+    private static function sameMoney($a, array $b): bool
+    {
+        $cents = self::centsOf($a);
+
+        return $cents !== null && $a['currency'] === $b['currency'] && $cents === self::centsOf($b);
     }
 
     // =========================================================================
@@ -653,7 +871,19 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         }
 
         // The buyer's proof before anything else: without it no status is synced, no order shown, no cart emptied.
-        $order = $this->buyerOrder($order_number, 'Return');
+        $order  = $this->buyerOrder($order_number, 'Return');
+        $method = null;
+
+        if ($order !== null) {
+            // The order's own payment method sets its statuses (its billing record), never the method the address names.
+            $method = $this->getVmPluginMethod((int) ($order['details']['BT']->virtuemart_paymentmethod_id ?? 0));
+
+            if (!$method || !$this->selectedThisElement($method->payment_element)) {
+                $this->log('Return: refused for order ' . (int) $order['details']['BT']->virtuemart_order_id . ' - it is not paid with a PaymentHood payment method', 'warning', 'return.method');
+                $order = null;
+            }
+        }
+
         if ($order === null) {
             $message = htmlspecialchars($this->refuseBuyerPage(), ENT_QUOTES, 'UTF-8');
 
@@ -667,73 +897,344 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
             return true;
         }
-        $virtuemart_order_id = (int) $order['details']['BT']->virtuemart_order_id;
-        $order_number        = (string) $order['details']['BT']->order_number;
 
-        // Re-verify with the API (authoritative).
-        $apiPayment   = $this->needsSetup() ? null : $this->api()->getPaymentByReference((string) $virtuemart_order_id);
-        $paymentState = is_array($apiPayment) ? strtolower((string) ($apiPayment['paymentState'] ?? '')) : '';
-        $phPaymentId  = is_array($apiPayment) ? (string) ($apiPayment['paymentId'] ?? '') : '';
-        $redirectUrl  = is_array($apiPayment) ? (string) ($apiPayment['redirectUrl'] ?? '') : '';
-        $transactionId = is_array($apiPayment) ? (string) ($apiPayment['transactionId'] ?? '') : '';
+        $this->_currentMethod = $method;
+        $virtuemart_order_id  = (int) $order['details']['BT']->virtuemart_order_id;
 
-        if ($paymentState !== '') {
-            $this->updateOrderStatusFromState($virtuemart_order_id, $order_number, $paymentmethod_id, $paymentState, $phPaymentId, $transactionId, $apiPayment, 'ReturnReceived');
+        // The order's bound payment, read from its app with its app's key (authoritative), then applied under a short lock
+        // of the order's row. An uncertain lookup (a failure, an empty answer, a status not known, a read older than the
+        // one applied, or one of no revision after one with) is never acted on: the card shows the order as it is here.
+        $payment   = null;
+        $decided   = '';
+        $app       = null;
+        $uncertain = false;
+
+        if (!$this->needsSetup()) {
+            [$payment, $decided, $app, $uncertain] = $this->returnLookup($virtuemart_order_id);
         }
 
-        // Build the result card.
+        // The order as it is now: paid where it is confirmed, or past that (shipped, completed) with its payment decided paid.
         $orderModel = VmModel::getModel('orders');
         $order      = $orderModel->getOrder($virtuemart_order_id);
-        $creds      = $this->getActiveCredentials();
-        $isSandbox  = (bool) $creds['sandbox_flag'];
+        $status     = (string) ($order['details']['BT']->order_status ?? '');
+        $awaiting   = $this->isAwaitingPayment($status);
+        $ended      = in_array($status, [$this->getStatusCode('refunded', 'R'), $this->getStatusCode('failed', 'X'),
+            $this->getStatusCode('cancelled', 'X')], true);
+
+        // The payment's state as known: the one decided on the payment as just read, else the order's own, its status and
+        // the state its payment row last decided. Only a decided "paid" (its capture covers the order) is shown as paid.
+        $state = $decided !== '' ? $decided : ($ended ? 'failed' : $this->appliedState($virtuemart_order_id));
+        $paid  = $status === $this->getStatusCode('success', 'C') || (!$awaiting && !$ended && $state === 'paid');
+
+        // A new checkout session ("Continue Payment") for a payment its buyer has not paid yet, of an order still waiting
+        // for it here, at an app whose events reach the shop. Its link is the buyer's secret, shown on this page alone, and
+        // only ever an https:// page.
+        $redirectUrl = '';
+
+        if ($awaiting && $payment !== null && in_array($payment['status'], ['created', 'pending'], true)) {
+            if ($app['events']) {
+                $redirectUrl = ApiClient::checkoutUrl($this->api($app['app_id'], $app['token'])->createCheckoutSession($payment['paymentId']));
+            } else {
+                $this->log('Return: no new checkout session for order ' . $virtuemart_order_id . ' - the ' . $app['mode']
+                    . ' app\'s shop is not subscribed to its events: connect again', 'warning', 'return.session');
+            }
+
+            $uncertain = $uncertain || $redirectUrl === '';
+        }
+
+        $cardState = $state;
+        if ($paid) {
+            $cardState = 'paid';
+        } elseif ($cardState === 'paid') {
+            // Decided paid, but not confirmed here (an order taken back to waiting by hand, say): not shown as done.
+            $cardState = 'pending';
+        }
 
         $amount       = isset($order['details']['BT']->order_total) ? (float) $order['details']['BT']->order_total : 0.0;
         $currencyCode = $this->resolveCurrencyCode($order);
 
-        $html = $this->renderResultCard($paymentState, $virtuemart_order_id, $amount, $currencyCode, $redirectUrl, $isSandbox);
+        // The Sandbox badge is the payment's: its bound app's kind, never the store's mode.
+        $html = $this->renderResultCard($cardState, $virtuemart_order_id, $amount, $currencyCode, $redirectUrl,
+            $app !== null && $app['mode'] === 'sandbox', $awaiting && $uncertain);
 
-        // Empty the cart.
-        $cart = VirtueMartCart::getCart();
-        $cart->emptyCart();
+        // The cart is emptied once, on the order's first return as paid, as VirtueMart's own payment plugins do on a
+        // completed payment: a later visit leaves the buyer's new cart alone. A buyer whose payment is still open, or could
+        // not be read, keeps it to pay.
+        if ($paid && $this->claimCartEmptying($virtuemart_order_id)) {
+            VirtueMartCart::getCart()->emptyCart();
+        }
 
         return true;
     }
 
+    /**
+     * The return page's lookup of the order's bound payment: read from its app (as the connection of this request has
+     * it), with the short timeout, outside any lock; then applied under a short lock of the order's row (applyPayment()).
+     *
+     * @return array [the payment as read and applied, else null; the state decided on it, '' where none; its app
+     *               (appOf()'s), null where the order has none bound or the app is gone; whether the lookup was uncertain]
+     */
+    private function returnLookup(int $orderId): array
+    {
+        $settings = $this->settings();
+
+        try {
+            $bound = $this->recordedPayment($orderId);
+        } catch (\Throwable $e) {
+            $this->logFailure('return.read', 'Return: the payment of order ' . $orderId . ' could not be read', $e);
+            return [null, '', null, true];
+        }
+
+        if ($bound === null) {
+            $this->log('Return: order ' . $orderId . ' has no payment recorded', 'info', 'return.read');
+            return [null, '', null, false];
+        }
+
+        $app = self::appOf($settings['connection'], $bound['app_id']);
+
+        if ($app === null) {
+            $this->log('Return: the payment of order ' . $orderId . ' is of an app the shop is no longer connected to', 'warning', 'return.read');
+            return [null, '', null, false];
+        }
+
+        if (!self::appActs($app, self::isSandboxMode($settings['params']))) {
+            $this->log('Return: the payment of order ' . $orderId . ' is a sandbox payment, which changes no order while the store is live', 'warning', 'return.read');
+            return [null, '', $app, false];
+        }
+
+        $reply = $this->api($app['app_id'], $app['token'])->getPayment($bound['payment_id']);
+
+        if ($reply['status'] !== 200 || !self::isPayment($reply['json'], $bound['payment_id'])) {
+            $this->log('Return: the payment of order ' . $orderId . ' could not be read (HTTP ' . $reply['status'] . ', or no payment of its id)', 'warning', 'return.read');
+            return [null, '', $app, true];
+        }
+
+        try {
+            $applied = $this->applyPayment($orderId, 'ReturnReceived', $app, $reply['json']);
+        } catch (\Throwable $e) {
+            $this->logFailure('return.update', 'Return: order ' . $orderId . ' could not be updated', $e);
+            return [null, '', $app, true];
+        }
+
+        if ($applied['outcome'] !== 'applied') {
+            $this->log('Return: nothing applied to order ' . $orderId . ' - ' . $applied['reason'], 'warning', 'return.read');
+            return [null, '', $app, true];
+        }
+
+        return [$reply['json'], $applied['state'], $app, false];
+    }
+
+    /**
+     * Claim the emptying of the order's cart, on its payment row: true for the first claim alone (the row had none, and
+     * now has its time), so the cart is emptied once whatever the visits. False for an order with no payment row, or a
+     * claim not written.
+     */
+    private function claimCartEmptying(int $orderId): bool
+    {
+        try {
+            $bound = $this->recordedPayment($orderId);
+
+            if ($bound === null || $bound['cart_emptied'] !== '') {
+                return false;
+            }
+
+            $db    = Factory::getDbo();
+            $query = $db->getQuery(true)
+                ->update($db->quoteName($this->_tablename))
+                ->set($db->quoteName('paymenthood_cart_emptied') . ' = ' . $db->quote(gmdate('Y-m-d H:i:s')))
+                ->where($db->quoteName('id') . ' = ' . $bound['row'])
+                ->where('(' . $db->quoteName('paymenthood_cart_emptied') . ' IS NULL OR ' . $db->quoteName('paymenthood_cart_emptied')
+                    . ' = ' . $db->quote('') . ')');
+            $db->setQuery($query);
+            $db->execute();
+
+            return $db->getAffectedRows() === 1;
+        } catch (\Throwable $e) {
+            $this->logFailure('return.cart', 'Return: the emptying of the cart of order ' . $orderId . ' could not be recorded', $e);
+            return false;
+        }
+    }
+
     // =========================================================================
-    // Payment notification (silent webhook) — task=notify
+    // Payment events — task=notify, marked as this plugin's
     // =========================================================================
 
+    /**
+     * An event of one of the shop's two apps: a CloudEvent naming a payment, which is read back from the API with that
+     * app's key, and applied to its order under a short lock of the order's row when it is the payment bound to the order
+     * (applyPayment()), all of it with the connection the event was authenticated with. PaymentHood sends any answer but
+     * 2xx again, for about a day, so: 200 when it was processed, and when the store will never act on it (logged as
+     * skipped); 400 or 401 when it is malformed or not authenticated; 5xx when it may be taken later. Each refusal or skip
+     * is logged in one line, with its reason alone: never a token, a secret, a header or the body.
+     */
     function plgVmOnPaymentNotification()
     {
-        // Only a notify that names a Paymenthood method (pm) is ours: the notify address the plugin gives Paymenthood
-        // always does. VirtueMart sends task=notify to every payment plugin, so any other is another plugin's (the IPN
-        // of VirtueMart's PayPal has no pm at all): left alone, with no output, no status code and no log line.
-        $paymentmethod_id = vRequest::getInt('pm', 0);
-        $method           = is_numeric($paymentmethod_id) && (int) $paymentmethod_id > 0
-            ? $this->getVmPluginMethod((int) $paymentmethod_id)
-            : null;
-
-        if (!$method || !$this->selectedThisElement($method->payment_element)) {
+        // Only a notify marked as the plugin's events address is ours. VirtueMart sends task=notify to every payment
+        // plugin, so any other is another plugin's (the IPN of VirtueMart's PayPal, say): left alone, with no output, no
+        // status code and no log line.
+        if (vRequest::getString(ConnectService::EVENTS_PARAM, '') !== '1') {
             return null;
         }
-        $this->_currentMethod = $method;
-        $paymentmethod_id     = (int) $paymentmethod_id;
-        $order_number         = vRequest::getString('on', '');
-        $order_number         = is_string($order_number) ? $order_number : '';
 
-        // Entry log — proves the webhook actually reached us. If you trigger a refund
-        // and DON'T see this line, the webhook never arrived (delivery/URL/routing),
-        // not a mapping problem.
+        // Entry log: proves the event reached the shop. An event that was sent but left no such line never arrived
+        // (its delivery, the address, the routing), whatever the lines below would say.
         $this->log(sprintf(
-            'Webhook received | reqMethod=%s pm=%d on=%s remoteIp=%s hasAuth=%d',
+            'Event received | reqMethod=%s remoteIp=%s hasAuth=%d',
             $_SERVER['REQUEST_METHOD'] ?? '?',
-            $paymentmethod_id,
-            $order_number !== '' ? $order_number : '(none)',
             $_SERVER['REMOTE_ADDR'] ?? '?',
             (isset($_SERVER['HTTP_AUTHORIZATION']) || isset($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) ? 1 : 0
-        ), 'info', 'webhook.entry');
+        ), 'info', 'event.entry');
 
-        // ── Bearer-token authentication against the stored global secret ────
+        // The connection, read strictly: a database that fails is a 500, which PaymentHood retries, never "not connected".
+        try {
+            $settings = ConnectionStore::read(true);
+        } catch (\Throwable $e) {
+            $this->logFailure('event.auth', 'Event not taken yet: the connection could not be read', $e);
+            return $this->answerEvent(500, 'not_processed');
+        }
+
+        // ── The app whose events carry this Bearer token ────────────────────
+        $app = $this->eventApp($settings, $this->bearerToken());
+        if ($app === null) {
+            return $this->answerEvent(401, 'unauthorized');
+        }
+
+        // ── The signature, before the body is read for anything ─────────────
+        // Signed are the body's bytes as they came, so it is read raw and checked before it is parsed.
+        $rawBody = (string) file_get_contents('php://input');
+
+        if (!$this->acceptEventSignature($app, $rawBody)) {
+            return $this->answerEvent(401, 'unauthorized');
+        }
+
+        // ── The event ───────────────────────────────────────────────────────
+        $event   = json_decode($rawBody, true);
+        $eventId = is_array($event) && is_string($event['id'] ?? null) ? $event['id'] : '';
+
+        if (!self::isCloudEvent($event)) {
+            $this->log('Event refused: its body is no CloudEvent 1.0 (an id, a specversion of 1.0, a type and a source) | app=' . $app['mode'], 'warning', 'event.body');
+            return $this->answerEvent(400, 'not_an_event');
+        }
+
+        // Its source names its app: the one whose token and signing secret it carries, whatever mode the shop is in.
+        if ($event['source'] !== '/v2/apps/' . $app['app_id']) {
+            $this->log('Event refused: its source is not the ' . $app['mode'] . ' app, whose token it carries | id=' . $eventId, 'warning', 'event.body');
+            return $this->answerEvent(400, 'another_app');
+        }
+
+        // A payment's event names its payment, which is checked before anything is skipped: a malformed event is refused as
+        // such, whatever the store would do with a well-formed one.
+        $paymentId = is_array($event['data'] ?? null) ? ($event['data']['paymentId'] ?? null) : null;
+        if (strncmp($event['type'], 'payment.', strlen('payment.')) === 0
+            && (!is_string($paymentId) || preg_match('/\A[A-Za-z0-9_-]{1,64}\z/', $paymentId) !== 1)) {
+            $this->log('Event refused: it names no payment | id=' . $eventId, 'warning', 'event.body');
+            return $this->answerEvent(400, 'no_payment');
+        }
+
+        // A test event shows the subscription works; a type this plugin does not act on is skipped, as more will come.
+        if ($event['type'] !== 'payment.updated') {
+            $this->log('Event taken, nothing to do | type=' . $event['type'] . ' app=' . $app['mode'] . ' id=' . $eventId, 'info', 'event.type');
+            return $this->answerEvent(200);
+        }
+
+        // A sandbox payment never changes an order while the store takes live payments; the live app's always may. An event
+        // the store will never act on is answered 200, skipped: any other answer is only sent again.
+        if (!self::appActs($app, self::isSandboxMode($settings['params']))) {
+            $this->log('Event skipped: a sandbox event changes no order while the store is in live mode | id=' . $eventId, 'info', 'event.mode');
+            return $this->answerEvent(200);
+        }
+
+        // ── The payment, read back: an event tells that it changed, the payment tells what ──
+        $reply = $this->api($app['app_id'], $app['token'])->getPayment($paymentId);
+
+        if ($reply['status'] === 404) {
+            $this->log('Event skipped: payment ' . $paymentId . ' is none of the ' . $app['mode'] . ' app\'s shop | id=' . $eventId, 'warning', 'event.verify');
+            return $this->answerEvent(200);
+        }
+
+        if ($reply['status'] !== 200) {
+            $this->log('Event not taken yet: payment ' . $paymentId . ' could not be read (HTTP ' . $reply['status'] . '), so PaymentHood sends it again | id=' . $eventId, 'error', 'event.verify');
+            return $this->answerEvent(503, 'payment_not_read');
+        }
+
+        // A payment of that id, with its reference: a payment answered without one is no answer to act on.
+        if (!self::isPayment($reply['json'], $paymentId) || !is_string($reply['json']['referenceId'] ?? null)) {
+            $this->log('Event not taken yet: the answer for payment ' . $paymentId . ' is no payment of that id with its reference | id=' . $eventId, 'error', 'event.verify');
+            return $this->answerEvent(502, 'payment_not_understood');
+        }
+
+        $payment = $reply['json'];
+
+        // Its reference is the order's id, as the pay step made it: a reference of any other kind names no order here.
+        // Nine digits at most, which any PHP's integer holds.
+        $referenceId = $payment['referenceId'];
+        $orderId     = preg_match('/\A[1-9][0-9]{0,8}\z/', $referenceId) === 1 ? (int) $referenceId : 0;
+        $order       = $orderId > 0 ? VmModel::getModel('orders')->getOrder($orderId) : null;
+        $orderBT     = $order['details']['BT'] ?? null;
+
+        if (!is_object($orderBT) || (int) ($orderBT->virtuemart_order_id ?? 0) !== $orderId) {
+            $this->log('Event skipped: the reference of payment ' . $paymentId . ' names no order of this shop | id=' . $eventId, 'warning', 'event.resolve');
+            return $this->answerEvent(200);
+        }
+
+        // The order's own payment method sets its statuses: one of this plugin's.
+        $method = $this->getVmPluginMethod((int) ($orderBT->virtuemart_paymentmethod_id ?? 0));
+        if (!$method || !$this->selectedThisElement($method->payment_element)) {
+            $this->log('Event skipped: order ' . $orderId . ' is not paid with a PaymentHood payment method | id=' . $eventId, 'warning', 'event.resolve');
+            return $this->answerEvent(200);
+        }
+        $this->_currentMethod = $method;
+
+        // Applied under a short lock of the order's row, where the order's binding, the revision it applied, what it is
+        // owed and its status are read again: the event's payment must be the one bound to it, of its reference, and no
+        // older than what it applied. The app is the event's, from the connection it was authenticated with.
+        try {
+            $applied = $this->applyPayment($orderId, 'Event', $app, $payment);
+        } catch (\Throwable $e) {
+            $this->logFailure('event.update', 'Event not taken yet: order ' . $orderId . ' could not be updated', $e);
+            return $this->answerEvent(500, 'not_processed');
+        }
+
+        switch ($applied['outcome']) {
+            case 'applied':
+                return $this->answerEvent(200);
+
+            case 'not_bound':
+                // The event came before the pay step's binding (the two run at once): it is taken when sent again.
+                $this->log('Event not taken yet: ' . $applied['reason'] . ' | id=' . $eventId, 'warning', 'event.resolve');
+                return $this->answerEvent(503, 'not_recorded_yet');
+
+            case 'not_understood':
+            case 'unordered':
+                // An answer of another reference, or one of no revision the order's could be weighed against: PaymentHood's
+                // next answer may be one to act on.
+                $this->log('Event not taken yet: ' . $applied['reason'] . ' | id=' . $eventId, 'error', 'event.verify');
+                return $this->answerEvent(502, 'payment_not_understood');
+
+            default:
+                // Another payment than the order's, an order no longer of this plugin's method, a status this version does
+                // not know, or a read older than the one applied: never to be acted on. An older read is expected, logged as
+                // information: a payment's events come close together, and the first one's read already took the newest.
+                $level = $applied['outcome'] === 'stale' ? 'info' : 'warning';
+                $this->log('Event skipped: ' . $applied['reason'] . ' | id=' . $eventId, $level, 'event.resolve');
+                return $this->answerEvent(200);
+        }
+    }
+
+    /**
+     * Answer an event: its status, and {"received":true} for one taken, {"received":false,"error":...} for any other.
+     */
+    private function answerEvent(int $status, string $error = ''): bool
+    {
+        http_response_code($status);
+        echo json_encode($status >= 200 && $status < 300 ? ['received' => true] : ['received' => false, 'error' => $error]);
+
+        return true;
+    }
+
+    /** The token of the request's "Authorization: Bearer" header, '' where it has none. */
+    private function bearerToken(): string
+    {
         $authHeader = $_SERVER['HTTP_AUTHORIZATION']
             ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
             ?? '';
@@ -741,149 +1242,62 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $headers    = getallheaders();
             $authHeader = (string) ($headers['Authorization'] ?? $headers['authorization'] ?? '');
         }
-        $receivedToken = '';
-        if (stripos($authHeader, 'Bearer ') === 0) {
-            $receivedToken = substr($authHeader, 7);
-        }
 
-        $creds        = $this->getActiveCredentials();
-        $storedSecret = (string) ($creds['webhook_secret'] ?? '');
-
-        if (!PaymentHelper::validateWebhookToken($storedSecret, $receivedToken)) {
-            http_response_code(401);
-            $this->log('Webhook: unauthorized - token mismatch', 'warning', 'webhook.auth');
-            echo json_encode(['received' => false, 'error' => 'unauthorized']);
-            return true;
-        }
-
-        // ── The signature, before the body is read for anything ─────────────
-        // Signed are the body's bytes as they came, so it is read raw and checked before it is parsed.
-        $rawBody = (string) file_get_contents('php://input');
-
-        if (!$this->acceptWebhookSignature($creds, $rawBody)) {
-            http_response_code(401);
-            echo json_encode(['received' => false, 'error' => 'unauthorized']);
-            return true;
-        }
-
-        // ── Parse the raw JSON body ─────────────────────────────────────────
-        $data = json_decode($rawBody, true);
-
-        if (!is_array($data)) {
-            http_response_code(400);
-            $this->log('Webhook: invalid JSON body', 'warning', 'webhook.body');
-            echo json_encode(['received' => false, 'error' => 'invalid_json']);
-            return true;
-        }
-
-        // Handle both {"payment":{...}} wrapped and bare {...} bodies.
-        $payload       = isset($data['payment']) && is_array($data['payment']) ? $data['payment'] : $data;
-        $refOrderId    = (int)    ($payload['referenceId'] ?? $payload['order_id'] ?? 0);
-        $phPaymentId   = (string) ($payload['paymentId']   ?? '');
-        $transactionId = (string) ($payload['transactionId'] ?? $payload['id'] ?? '');
-
-        // What did the webhook body actually say? (event type + state are the keys
-        // that tell us whether Paymenthood reports the refund here.)
-        $bodyState  = strtolower((string) ($payload['paymentState'] ?? $payload['status'] ?? ''));
-        $bodyEvent  = (string) ($data['eventType'] ?? $data['type'] ?? $data['event'] ?? $payload['eventType'] ?? $payload['type'] ?? '');
-        $this->log(sprintf(
-            'Webhook body | event=%s bodyState=%s referenceId=%d paymentId=%s txId=%s bodyLen=%d',
-            $bodyEvent !== '' ? $bodyEvent : '(none)',
-            $bodyState !== '' ? $bodyState : '(none)',
-            $refOrderId,
-            $phPaymentId !== '' ? PaymentHelper::mask($phPaymentId) : '(none)',
-            $transactionId !== '' ? $transactionId : '(none)',
-            strlen($rawBody)
-        ), 'info', 'webhook.body');
-
-        if ($refOrderId < 1) {
-            // Try resolving via the order_number on the URL.
-            if ($order_number !== '') {
-                $refOrderId = (int) VirtueMartModelOrders::getOrderIdByOrderNumber($order_number);
-            }
-        }
-
-        if ($refOrderId < 1) {
-            http_response_code(400);
-            $this->log('Webhook: missing/unknown orderId', 'warning', 'webhook.resolve');
-            echo json_encode(['received' => false, 'error' => 'missing_order']);
-            return true;
-        }
-
-        if (empty($order_number)) {
-            $om = VmModel::getModel('orders');
-            $order_number = (string) $om->getOrderNumber($refOrderId);
-        }
-
-        // ── Re-verify payment state with the API — never trust the body ─────
-        $apiPayment = $this->api()->getPaymentByReference((string) $refOrderId);
-        if (!is_array($apiPayment)) {
-            http_response_code(502);
-            $this->log("Webhook: API verification failed for orderId={$refOrderId}", 'error', 'webhook.verify');
-            echo json_encode(['received' => false, 'error' => 'verification_failed']);
-            return true;
-        }
-
-        $apiState = strtolower((string) ($apiPayment['paymentState'] ?? ''));
-        if ($phPaymentId === '') {
-            $phPaymentId = (string) ($apiPayment['paymentId'] ?? '');
-        }
-
-        // Normally we trust the API re-verification. But some gateways keep the
-        // payment as 'captured' after a refund and report the refund only in the
-        // webhook body (authenticated by its token and, where the shop has the
-        // signing secret, its signature). So if the webhook reports a terminal
-        // NEGATIVE state the API hasn't reflected yet, trust the webhook body.
-        $negative       = ['refunded', 'failed', 'disputed', 'cancelled', 'canceled'];
-        $effectiveState = $apiState;
-        if (in_array($bodyState, $negative, true) && !in_array($apiState, $negative, true)) {
-            $effectiveState = $bodyState;
-            $this->log(
-                "Webhook: API state='{$apiState}' but authenticated body state='{$bodyState}' — trusting webhook body",
-                'warning',
-                'webhook.verify'
-            );
-        } else {
-            $this->log(
-                "Webhook: re-verified | orderId={$refOrderId} apiState='{$apiState}' bodyState='{$bodyState}'",
-                'info',
-                'webhook.verify'
-            );
-        }
-
-        $this->updateOrderStatusFromState($refOrderId, $order_number, (int) $this->_currentMethod->virtuemart_paymentmethod_id, $effectiveState, $phPaymentId, $transactionId, $apiPayment, 'Webhook');
-
-        http_response_code(200);
-        echo json_encode(['received' => true]);
-        return true;
+        return stripos($authHeader, 'Bearer ') === 0 ? substr($authHeader, 7) : '';
     }
 
     /**
-     * Whether a webhook carries the Standard Webhooks signature of the active app's signing secret: the app whose
-     * webhook token was just checked. A refusal is logged in one line, with its reason alone: never the secret, a
-     * header or the body.
+     * The app whose events carry $token as their Bearer token, with its key and its signing secret: each app's shop was
+     * subscribed with a token of its own at the connect. Null for none of them, and whenever the shop holds no connection
+     * to the merchant API version 2, or tokens of version 1 anywhere, which no call is made with. Both apps' tokens are
+     * compared, a match or not, each in constant time.
      *
-     * A shop connected by a version that did not fetch the signing secret has none: its webhooks are taken on their
-     * token alone, as before, and each says so in the log.
+     * @param array $settings ConnectionStore::read()
+     * @return array|null appOf()'s
      */
-    private function acceptWebhookSignature(array $creds, string $rawBody): bool
+    private function eventApp(array $settings, string $token): ?array
     {
-        $secret = (string) ($creds['webhook_signing_secret'] ?? '');
+        $connection = $settings['connection'];
 
-        if ($secret === '') {
+        if ($settings['legacy'] !== [] || !ConnectionStore::isV2($connection)) {
             $this->log(
-                'Webhook: signature not checked - no signing secret is stored for the ' . $creds['mode'] . ' app.'
-                    . ' Connecting again (Connect to another project, then the same project) fetches it.',
+                'Event refused: unauthorized - the shop is not connected to PaymentHood'
+                    . ($connection !== [] || $settings['legacy'] !== [] ? ' (connected by an earlier version: Reconnect to PaymentHood in the plugin settings)' : ''),
                 'warning',
-                'webhook.signature'
+                'event.auth'
             );
-            return true;
+            return null;
         }
 
+        $found = null;
+
+        foreach (['live', 'sandbox'] as $mode) {
+            $matches = PaymentHelper::validateWebhookToken($connection[$mode . '_webhook_secret'], $token);
+
+            // The credentials are those of the app whose token matched, by its kind, never looked up again by an id.
+            if ($matches && $found === null) {
+                $found = self::appOfMode($connection, $mode);
+            }
+        }
+
+        if ($found === null) {
+            $this->log('Event refused: unauthorized - token mismatch', 'warning', 'event.auth');
+        }
+
+        return $found;
+    }
+
+    /**
+     * Whether an event carries the Standard Webhooks signature of its app's signing secret. A refusal is logged in one
+     * line, with its reason alone: never the secret, a header or the body. An event is never taken unsigned: a connect
+     * stores no app without its secret.
+     */
+    private function acceptEventSignature(array $app, string $rawBody): bool
+    {
         $allHeaders = function_exists('getallheaders') ? getallheaders() : [];
         $headers    = WebhookSignature::readHeaders($_SERVER, is_array($allHeaders) ? $allHeaders : []);
         $result     = WebhookSignature::verify(
-            $secret,
+            $app['signing_secret'],
             $headers['id'],
             $headers['timestamp'],
             $headers['signature'],
@@ -896,7 +1310,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return true;
         }
 
-        $line = 'Webhook: unauthorized - signature ' . $result;
+        $line = 'Event refused: unauthorized - signature ' . $result . ' | app=' . $app['mode'];
         if ($result === WebhookSignature::OUTSIDE_WINDOW) {
             $line .= sprintf(
                 ' | clockDifference=%+ds (the shop\'s clock minus the signed time; at most %ds either way is taken)',
@@ -904,51 +1318,27 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 WebhookSignature::TOLERANCE_SECONDS
             );
         } elseif ($result === WebhookSignature::MISMATCH) {
-            $line .= ' | a signing secret rotated at the Paymenthood console fails every webhook until the shop is'
+            $line .= ' | a signing secret rotated at the PaymentHood console fails every event until the shop is'
                 . ' connected again (Connect to another project, then the same project)';
         }
-        $this->log($line, 'warning', 'webhook.signature');
+        $this->log($line, 'warning', 'event.signature');
 
         return false;
     }
 
-    // =========================================================================
-    // User payment cancel
-    // =========================================================================
-
-    function plgVmOnUserPaymentCancel()
+    /** Whether a body is a CloudEvent this plugin reads: of specversion 1.0, with an id, a type and a source, each a string. */
+    private static function isCloudEvent($event): bool
     {
-        $order_number     = vRequest::getString('on', '');
-        $paymentmethod_id = vRequest::getInt('pm', 0);
-
-        if (empty($paymentmethod_id) || !$this->selectedThisByMethodId($paymentmethod_id)) {
-            return null;
-        }
-        $this->_currentMethod = $this->getVmPluginMethod($paymentmethod_id);
-
-        vmLanguage::loadJLang('com_virtuemart');
-
-        // The buyer's proof before anything else: without it the order is not changed.
-        $order = $this->buyerOrder($order_number, 'Cancel');
-        if ($order === null) {
-            vmWarn($this->refuseBuyerPage());
-            return true;
-        }
-        $virtuemart_order_id = (int) $order['details']['BT']->virtuemart_order_id;
-        $status              = (string) ($order['details']['BT']->order_status ?? '');
-
-        // VirtueMart's handlePaymentUserCancel sets the order's status, with that status' stock moves: back to
-        // Pending in VirtueMart 4, Cancelled in VirtueMart 3 (it removes no order). So only an order still waiting
-        // for its payment is cancelled, never one paid, confirmed, refunded or cancelled already.
-        if (!$this->isAwaitingPayment($status)) {
-            $this->log("Cancel by buyer ignored for order {$virtuemart_order_id}: status {$status} is not waiting for payment", 'info', 'cancel');
-            return true;
+        if (!is_array($event) || ($event['specversion'] ?? null) !== '1.0') {
+            return false;
         }
 
-        VmInfo(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_CANCELLED'));
-        $this->log('Payment cancelled by buyer, order ' . $virtuemart_order_id, 'info', 'cancel');
+        foreach (['id', 'type', 'source'] as $attribute) {
+            if (!is_string($event[$attribute] ?? null) || $event[$attribute] === '') {
+                return false;
+            }
+        }
 
-        $this->handlePaymentUserCancel($virtuemart_order_id);
         return true;
     }
 
@@ -1011,8 +1401,9 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Whether an order of the current method still waits for its payment: in the method's pending status, and in
-     * none of the statuses a payment ends in (which the merchant may have mapped to the same code).
+     * Whether an order of the current method still waits for its payment: in the method's pending status, or in
+     * VirtueMart's own (P, the status an order is made in), and in none of the statuses a payment ends in (which the
+     * merchant may have mapped to the same code). Shipped, completed and every other status are past it.
      */
     private function isAwaitingPayment(string $status): bool
     {
@@ -1023,7 +1414,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $this->getStatusCode('cancelled', 'X'),
         ];
 
-        return $status === $this->getStatusCode('pending', 'P') && !in_array($status, $ended, true);
+        return in_array($status, [$this->getStatusCode('pending', 'P'), 'P'], true) && !in_array($status, $ended, true);
     }
 
     /**
@@ -1035,7 +1426,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     // =========================================================================
-    // Back-office order display ("View in Paymenthood" card)
+    // Back-office order display ("View in PaymentHood" card)
     // =========================================================================
 
     public function plgVmOnShowOrderBEPayment($virtuemart_order_id, $method_id)
@@ -1050,30 +1441,30 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return '';
         }
 
-        // The order_number is needed for the API reference (which is the order id).
-        $om          = VmModel::getModel('orders');
-        $orderNumber = $om->getOrderNumber($virtuemart_order_id);
-
-        // Resolve the Paymenthood payment id (server-side; back-office, trusted).
-        $apiPayment = $this->api()->getPaymentByReference((string) $virtuemart_order_id);
-        $paymentId  = is_array($apiPayment) ? (string) ($apiPayment['paymentId'] ?? '') : '';
-
-        if ($paymentId === '') {
-            // Fall back to the stored row.
-            $mData = $this->getDataByOrderId($virtuemart_order_id);
-            if ($mData && !empty($mData->paymenthood_payment_id)) {
-                $paymentId = (string) $mData->paymenthood_payment_id;
-            }
+        // The payment the pay step recorded for the order, with its app; for an order with none, its payment at the
+        // active app by its reference, the order id (server-side; back-office, trusted).
+        try {
+            $recorded = $this->recordedPayment((int) $virtuemart_order_id);
+        } catch (\Throwable $e) {
+            $this->logFailure('order.card', 'The payment of order ' . (int) $virtuemart_order_id . ' could not be read', $e);
+            $recorded = null;
         }
 
+        $paymentId = $recorded['payment_id'] ?? '';
+        $appId     = $recorded['app_id'] ?? '';
+
         if ($paymentId === '') {
+            $payment   = $this->api()->findPayment((string) $virtuemart_order_id);
+            $paymentId = is_string($payment['paymentId'] ?? null) ? $payment['paymentId'] : '';
+            $appId     = $this->getActiveCredentials()['app_id'];
+        }
+
+        if ($paymentId === '' || $appId === '') {
             return '';
         }
 
-        $creds      = $this->getActiveCredentials();
-        $consoleUrl = self::PANEL_URL . '/' . urlencode($creds['app_id'])
-            . '/payments/detail?appId=' . urlencode($creds['app_id'])
-            . '&paymentId=' . urlencode($paymentId);
+        // The payment on the console, which opens it by its version 2 id, at the app it is of.
+        $consoleUrl = ApiClient::CONSOLE_URL . '/apps/' . rawurlencode($appId) . '/payments/' . rawurlencode($paymentId);
 
         $logoLight  = htmlspecialchars(AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png'), ENT_QUOTES, 'UTF-8');
         $logoDark   = htmlspecialchars(AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-dark.png'), ENT_QUOTES, 'UTF-8');
@@ -1095,9 +1486,9 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         return '<div id="ph-od-card" '
             . 'class="card p-3 d-flex flex-row justify-content-between align-items-center gap-3">'
             . '<div class="d-flex align-items-center gap-3">'
-            . '<div><img src="' . $logoLight . '" alt="Paymenthood" class="ph-od-logo ph-od-logo--lt">'
+            . '<div><img src="' . $logoLight . '" alt="PaymentHood" class="ph-od-logo ph-od-logo--lt">'
             . '<img src="' . $logoDark . '" alt="" aria-hidden="true" class="ph-od-logo ph-od-logo--dk"></div>'
-            . '<div><div class="fw-bold">Paymenthood</div>'
+            . '<div><div class="fw-bold">PaymentHood</div>'
             . '<div class="text-muted small">Payment ID: <strong>' . $paymentEsc . '</strong></div></div></div>'
             . '<a href="' . $consoleEsc . '" target="_blank" rel="noopener noreferrer" '
             . 'class="btn btn-sm btn-outline-primary">' . vmText::_('VMPAYMENT_PAYMENTHOOD_VIEW_IN_CONSOLE') . '</a>'
@@ -1105,11 +1496,24 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     // =========================================================================
-    // Conditions (publish up/down support)
+    // Conditions (a connection, a gateway for the currency, publish up/down)
     // =========================================================================
 
     protected function checkConditions($cart, $method, $cart_prices)
     {
+        // A shop with no connection, one with tokens of version 1 that no call is made with, one whose active app's shop
+        // was not subscribed to its events, or one whose plugin table lacks a column a payment is bound with takes no
+        // payment: the checkout does not offer the method.
+        $notTaken = $this->whyNoPayment();
+
+        if ($notTaken !== '') {
+            if (!$this->needsSetup()) {
+                $this->log('Checkout: the method is not offered - ' . $notTaken, 'warning', 'checkout.setup');
+            }
+
+            return false;
+        }
+
         if (!empty($method->publishup)) {
             $nowDate    = Factory::getDate();
             $publish_up = Factory::getDate($method->publishup);
@@ -1125,126 +1529,622 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             }
         }
 
+        // Nor where no gateway of the app takes the currency the order would be paid in.
+        if (!$this->takesCurrency($method)) {
+            return false;
+        }
+
         return parent::checkConditions($cart, $method, $cart_prices);
     }
 
-    // =========================================================================
-    // Order status update (idempotent, via updateStatusForOneOrder)
-    // =========================================================================
-
     /**
-     * Map a Paymenthood payment state to the configured VM order-state code and
-     * apply it idempotently. Also refreshes the stored plugin-table row.
+     * Whether a gateway of the active app takes the method's payment currency, the one the order is paid in. Gateways that
+     * cannot be read take none: the checkout offers no payment that could not start.
      */
-    private function updateOrderStatusFromState(
-        int    $virtuemart_order_id,
-        string $order_number,
-        int    $paymentmethod_id,
-        string $paymentState,
-        string $phPaymentId,
-        string $transactionId,
-        $apiPayment,
-        string $trigger
-    ): void {
-        $paymentState = strtolower(trim($paymentState));
-
-        $newStatus = $this->mapStateToStatus($paymentState);
-        $this->log(
-            sprintf('%s: mapping state=%s -> status=%s (order %d)', $trigger, $paymentState, $newStatus ?? '(none)', $virtuemart_order_id),
-            'info',
-            'sync.map'
-        );
-        if ($newStatus === null) {
-            $this->log("{$trigger}: non-terminal/unknown state '{$paymentState}' for order {$virtuemart_order_id}", 'info', 'sync.skip');
-            $this->storeGatewayResponse($virtuemart_order_id, $order_number, $paymentmethod_id, $paymentState, $phPaymentId, $transactionId, $apiPayment);
-            return;
-        }
-
-        $orderModel = VmModel::getModel('orders');
-        $order      = $orderModel->getOrder($virtuemart_order_id);
-
-        $current = isset($order['details']['BT']->order_status) ? (string) $order['details']['BT']->order_status : '';
-
-        // Idempotency: skip if already at target status.
-        if ($current === $newStatus) {
-            $this->log("{$trigger}: already at '{$newStatus}' for order {$virtuemart_order_id} - skipped", 'info', 'sync.skip');
-            $this->storeGatewayResponse($virtuemart_order_id, $order_number, $paymentmethod_id, $paymentState, $phPaymentId, $transactionId, $apiPayment);
-            return;
-        }
-
-        $comment = "Status changed by Paymenthood {$trigger}. State: {$paymentState}.";
-        if ($transactionId !== '') {
-            $comment .= " TxID: {$transactionId}.";
-        }
-        if ($phPaymentId !== '') {
-            $comment .= " PaymentID: {$phPaymentId}.";
-        }
-
-        $orderUpdate = array(
-            'order_status'      => $newStatus,
-            'customer_notified' => 1,
-            'comments'          => $comment,
-        );
-        $orderModel->updateStatusForOneOrder($virtuemart_order_id, $orderUpdate, true);
-
-        $this->storeGatewayResponse($virtuemart_order_id, $order_number, $paymentmethod_id, $paymentState, $phPaymentId, $transactionId, $apiPayment);
-
-        $this->log("{$trigger}: order {$virtuemart_order_id} -> {$newStatus} (state {$paymentState})", 'info', 'sync.update');
-    }
-
-    /**
-     * Refresh the gateway columns on the stored plugin-table row.
-     */
-    private function storeGatewayResponse(
-        int    $virtuemart_order_id,
-        string $order_number,
-        int    $paymentmethod_id,
-        string $paymentState,
-        string $phPaymentId,
-        string $transactionId,
-        $apiPayment
-    ): void {
-        $dbValues = array(
-            'virtuemart_order_id'         => $virtuemart_order_id,
-            'order_number'                => $order_number,
-            'virtuemart_paymentmethod_id' => $paymentmethod_id,
-            'paymenthood_payment_state'   => $paymentState,
-        );
-        if ($phPaymentId !== '') {
-            $dbValues['paymenthood_payment_id'] = $phPaymentId;
-        }
-        if ($transactionId !== '') {
-            $dbValues['paymenthood_transaction_id'] = $transactionId;
-        }
-        if (is_array($apiPayment)) {
-            $dbValues['paymenthood_fullresponse'] = json_encode($apiPayment);
-        }
-        $this->storePSPluginInternalData($dbValues, $this->_tablepkey, 0);
-    }
-
-    /**
-     * Map a Paymenthood payment state to a configured VM order-state code.
-     * Returns null for non-terminal states (no status change).
-     */
-    private function mapStateToStatus(string $paymentState): ?string
+    private function takesCurrency($method): bool
     {
-        // NOTE: VirtueMart status CODES are install-specific. In the default scheme:
-        //   C=Confirmed  R=Refunded  X=Cancelled  D=Denied  F=COMPLETED  P=Pending
-        // so "F" must NOT be used for failed payments (it means Completed).
-        switch ($paymentState) {
-            case 'captured':
-                return $this->getStatusCode('success', 'C');
-            case 'refunded':
-                return $this->getStatusCode('refunded', 'R');
-            case 'failed':
-            case 'disputed':
-                return $this->getStatusCode('failed', 'X');
-            case 'cancelled':
-            case 'canceled':
-                return $this->getStatusCode('cancelled', 'X');
-            default:
-                return null;
+        return $this->gatewaysFor($method) !== [];
+    }
+
+    /**
+     * The active app's gateways that take the method's payment currency, the one the order is paid in
+     * (GET /v2/apps/{appId}/payment-profiles?currency=...), asked once per currency and request; [] where none does, or
+     * they could not be read.
+     */
+    private function gatewaysFor($method): array
+    {
+        $method = clone $method;
+        $code   = (string) shopFunctions::getCurrencyByID(self::getPaymentCurrency($method), 'currency_code_3');
+
+        if (!array_key_exists($code, $this->currencyCache)) {
+            $profiles = $code !== '' ? $this->api()->listProfiles($code) : null;
+
+            $this->currencyCache[$code] = is_array($profiles) ? array_values(array_filter($profiles, 'is_array')) : [];
+
+            if ($this->currencyCache[$code] === []) {
+                $this->log(
+                    'Checkout: the method is not offered - '
+                        . ($profiles === null ? 'the gateways of the app could not be read' : 'no gateway of the app takes ' . $code),
+                    'info',
+                    'checkout.currency'
+                );
+            }
         }
+
+        return $this->currencyCache[$code];
+    }
+
+    // =========================================================================
+    // Order status update (forward only, under a short lock of the order's row)
+    // =========================================================================
+
+    /**
+     * Apply a payment, as its caller read it from PaymentHood (with the short timeout, outside any lock), to its order,
+     * under a short lock of the order's row. Under the lock: the order of one of this plugin's payment methods; the payment
+     * the one bound to it, at its app, of the order's reference, in a status this version knows; its revision no older
+     * than the one the order applied, and, once it applied one, a revision at all; then what the order is owed now (its
+     * total as the locked row has it, in the payment currency) and the change from its status (decide()), written, or the
+     * reason for none given. Each change goes forward from what the order is now, so an event and the buyer's return, or
+     * two events, never both make it, and the buyer is notified once of each; the payment row (the state decided, the
+     * read's revision, the notes written) is written last.
+     *
+     * @param array $app     The payment's app, from the connection the caller was authenticated with (appOf()'s)
+     * @param array $payment The payment as read (isPayment()'s)
+     * @return array ['outcome' => 'applied', or why nothing was: 'not_ours', 'not_bound', 'another', 'not_understood',
+     *               'unknown_status', 'unordered', 'stale'; 'reason' => why, for the log; 'state' => the state decided,
+     *               '' where none was]
+     * @throws \Throwable when the order, its status, its history or its payment row could not be read or written
+     *                    (rolled back: an event answers 500)
+     */
+    private function applyPayment(int $orderId, string $trigger, array $app, array $payment): array
+    {
+        $result    = ['outcome' => '', 'reason' => '', 'state' => ''];
+        $paymentId = (string) $payment['paymentId'];
+        $revision  = is_string($payment['revision'] ?? null) ? $payment['revision'] : '';
+
+        $this->underOrderLock($orderId, function (array $locked) use ($orderId, $trigger, $app, $payment, $paymentId, $revision, &$result): void {
+            $skip = static function (string $outcome, string $reason) use (&$result): void {
+                $result['outcome'] = $outcome;
+                $result['reason']  = $reason;
+            };
+
+            // The order's own payment method sets its statuses: one of this plugin's.
+            $method = $this->getVmPluginMethod($locked['virtuemart_paymentmethod_id']);
+            if (!$method || !$this->selectedThisElement($method->payment_element)) {
+                $skip('not_ours', 'order ' . $orderId . ' is not paid with a PaymentHood payment method');
+                return;
+            }
+            $this->_currentMethod = $method;
+
+            // The payment bound to the order: the one payment whose events and returns change it.
+            $bound = $this->recordedPayment($orderId);
+            if ($bound === null) {
+                $skip('not_bound', 'order ' . $orderId . ' has no payment recorded yet');
+                return;
+            }
+
+            if ($bound['payment_id'] !== $paymentId || $bound['app_id'] !== $app['app_id']) {
+                $skip('another', 'payment ' . $paymentId . ' is not the payment order ' . $orderId . ' recorded (' . $bound['payment_id']
+                    . '), so it changes nothing');
+                return;
+            }
+
+            if (($payment['referenceId'] ?? null) !== (string) $orderId) {
+                $skip('not_understood', 'payment ' . $paymentId . ' was read with another reference than order ' . $orderId);
+                return;
+            }
+
+            if (!self::statusKnown($payment)) {
+                $skip('unknown_status', 'payment ' . $paymentId . ' has a status this version does not know, so it changes nothing');
+                return;
+            }
+
+            // The revision the order applied orders the reads: an older one is never applied, and once one was, a read of
+            // none (or of one that is no number) cannot be weighed against it.
+            if (self::isRevision($bound['revision']) && !self::isRevision($revision)) {
+                $skip('unordered', 'payment ' . $paymentId . ' was read with no revision to weigh against the one order ' . $orderId
+                    . ' applied (' . $bound['revision'] . ')');
+                return;
+            }
+
+            if (self::isOlderRevision($revision, $bound['revision'])) {
+                $skip('stale', 'payment ' . $paymentId . ' was read at revision ' . $revision . ', older than the one order ' . $orderId
+                    . ' applied (' . $bound['revision'] . '), so it changes nothing');
+                return;
+            }
+
+            // What the order is owed now: its total as the locked row has it, in the payment currency, as the pay step
+            // charges it.
+            $due     = $this->amountDue($method, $locked['order_total'], $locked['payment_currency_id']);
+            $state   = self::stateOf($payment, $due['currency']);
+            $current = $locked['order_status'];
+
+            [$newStatus, $note, $decided, $notes, $reason] = $this->decide($state, $current, $payment, $due, $bound['notes']);
+
+            $this->log(
+                sprintf('%s: order %d in status %s, payment %s in state %s (status %s, revision %s) -> %s', $trigger, $orderId, $current,
+                    $paymentId, $decided, $payment['status'], $revision !== '' ? $revision : 'none',
+                    $newStatus !== null ? 'status ' . $newStatus : ($note !== null ? 'a note' : 'nothing: ' . $reason)),
+                'info',
+                'sync.map'
+            );
+
+            $orders = VmModel::getModel('orders');
+
+            if ($newStatus !== null) {
+                if ($orders->updateStatusForOneOrder($orderId, [
+                    'order_status'      => $newStatus,
+                    'customer_notified' => 1,
+                    'comments'          => $this->statusComment($trigger, $decided, $payment),
+                ], true) === false) {
+                    throw new \RuntimeException('The order\'s status was not written.');
+                }
+            } elseif ($note !== null) {
+                // A note in the order's history, its status as it is, the buyer not told. The notes kept on the payment row
+                // say it was written (once): they are saved below only after the history holds it, which VirtueMart does
+                // not tell, so it is read back by its comment.
+                $before = $this->lastHistoryId($orderId);
+
+                if ($orders->updateStatusForOneOrder($orderId, [
+                    'order_status'      => $current,
+                    'customer_notified' => 0,
+                    'comments'          => $note,
+                ], false) === false || !$this->historyHolds($orderId, $before, $note)) {
+                    throw new \RuntimeException('The note was not written in the order\'s history.');
+                }
+            }
+
+            if (!$this->updatePaymentRow($bound['row'], $decided, $payment, $notes)) {
+                throw new \RuntimeException('The order\'s payment row was not written.');
+            }
+
+            $result = ['outcome' => 'applied', 'reason' => '', 'state' => $decided];
+        });
+
+        return $result;
+    }
+
+    /**
+     * Bind the order to its payment under a short lock of the order's row, and mark the order pending there where its
+     * payment is still open (created, pending, authorized): all of it or nothing. Only for an order of one of this plugin's
+     * payment methods, still waiting for its payment, bound to no payment yet (then a row of the plugin table with the
+     * payment's id and app) or to this one already (nothing new). The pay step calls it only once the payment passed its
+     * rules: the order's reference, a status this version knows, the order's amount.
+     *
+     * @return string 'bound', or why not: 'not_ours' (the order is no longer paid with one of this plugin's methods),
+     *                'another' (it is bound to another payment), 'not_awaiting' (its status is past waiting for its
+     *                payment, or ended), 'failed' (a write declined or not read back: none of it is kept)
+     */
+    private function bindPayment(object $orderBT, int $methodId, string $appId, array $payment, array $fields): string
+    {
+        $orderId = (int) $orderBT->virtuemart_order_id;
+        $outcome = 'failed';
+
+        try {
+            $this->underOrderLock($orderId, function (array $locked) use ($orderBT, $orderId, $methodId, $appId, $payment, $fields, &$outcome): void {
+                $method = $this->getVmPluginMethod($locked['virtuemart_paymentmethod_id']);
+                if (!$method || !$this->selectedThisElement($method->payment_element)) {
+                    $outcome = 'not_ours';
+                    return;
+                }
+
+                $bound = $this->recordedPayment($orderId);
+
+                if ($bound !== null && ($bound['payment_id'] !== $payment['paymentId'] || $bound['app_id'] !== $appId)) {
+                    $outcome = 'another';
+                    return;
+                }
+
+                if (!$this->isAwaitingPayment($locked['order_status'])) {
+                    $outcome = 'not_awaiting';
+                    return;
+                }
+
+                if ($bound === null) {
+                    // Nothing is applied yet: the state, the revision and the notes are left to the first apply.
+                    $this->storePSPluginInternalData($fields + [
+                        'virtuemart_order_id'         => $orderId,
+                        'order_number'                => (string) $orderBT->order_number,
+                        'virtuemart_paymentmethod_id' => $methodId,
+                        'cost_per_transaction'        => $this->_currentMethod->cost_per_transaction,
+                        'cost_min_transaction'        => isset($this->_currentMethod->cost_min_transaction) ? $this->_currentMethod->cost_min_transaction : 0,
+                        'cost_percent_total'          => $this->_currentMethod->cost_percent_total,
+                        'tax_id'                      => $this->_currentMethod->tax_id,
+                        'paymenthood_payment_id'      => (string) $payment['paymentId'],
+                        'paymenthood_app_id'          => $appId,
+                        'paymenthood_payment_state'   => '',
+                        'paymenthood_revision'        => '',
+                        'paymenthood_notes'           => '',
+                        'paymenthood_cart_emptied'    => '',
+                        'paymenthood_fullresponse'    => self::kept($payment),
+                    ]);
+
+                    // VirtueMart's table swallows its own errors: the binding is what the row reads back.
+                    $bound = $this->recordedPayment($orderId);
+
+                    if ($bound === null || $bound['payment_id'] !== $payment['paymentId'] || $bound['app_id'] !== $appId) {
+                        throw new \RuntimeException('The order\'s payment row was not written.');
+                    }
+                }
+
+                // A payment still open: the order is marked as waiting for it before the buyer goes to pay. A write declined
+                // keeps none of the binding, and sends the buyer nowhere.
+                if (in_array($payment['status'], ['created', 'pending', 'authorized'], true)
+                    && VmModel::getModel('orders')->updateStatusForOneOrder($orderId, [
+                        'order_status'      => $this->getStatusCode('pending', 'P'),
+                        'customer_notified' => 0,
+                        'comments'          => 'Awaiting PaymentHood payment.',
+                    ], false) === false) {
+                    throw new \RuntimeException('The order was not marked pending.');
+                }
+
+                $outcome = 'bound';
+            });
+        } catch (\Throwable $e) {
+            $this->logFailure('pay.record', 'The payment of order ' . $orderId . ' could not be bound to it', $e);
+            return 'failed';
+        }
+
+        return $outcome;
+    }
+
+    /** The id of the order's latest history entry, 0 where it has none. */
+    private function lastHistoryId(int $orderId): int
+    {
+        $db = Factory::getDbo();
+
+        return (int) $db->setQuery(
+            'SELECT MAX(' . $db->quoteName('virtuemart_order_history_id') . ') FROM ' . $db->quoteName('#__virtuemart_order_histories')
+            . ' WHERE ' . $db->quoteName('virtuemart_order_id') . ' = ' . $orderId
+        )->loadResult();
+    }
+
+    /**
+     * Whether an entry of the order's history written after entry $before holds the note, by its comment: VirtueMart
+     * writes the entry of a status update without telling whether it did. (It keeps a comment with its line breaks as
+     * <br />.)
+     */
+    private function historyHolds(int $orderId, int $before, string $note): bool
+    {
+        $db       = Factory::getDbo();
+        $comments = $db->setQuery(
+            'SELECT ' . $db->quoteName('comments') . ' FROM ' . $db->quoteName('#__virtuemart_order_histories')
+            . ' WHERE ' . $db->quoteName('virtuemart_order_id') . ' = ' . $orderId
+            . ' AND ' . $db->quoteName('virtuemart_order_history_id') . ' > ' . $before
+        )->loadColumn();
+
+        foreach ((array) $comments as $comment) {
+            $comment = html_entity_decode(preg_replace('#<br\s*/?>#i', '', (string) $comment), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+
+            if (trim($comment) === trim($note)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** The state the order's payment row last decided, as the return page shows it: 'paid', else 'pending'. */
+    private function appliedState(int $orderId): string
+    {
+        try {
+            $bound = $this->recordedPayment($orderId);
+        } catch (\Throwable $e) {
+            return 'pending';
+        }
+
+        return ($bound['state'] ?? '') === 'paid' ? 'paid' : 'pending';
+    }
+
+    /**
+     * Whether a payment's revision is older than the one applied: decimal strings both, as version 2 writes them (its
+     * change time, in ticks), compared as numbers of any length. Any other revision, or none, is not compared.
+     */
+    private static function isOlderRevision(string $revision, string $applied): bool
+    {
+        if (!self::isRevision($revision) || !self::isRevision($applied)) {
+            return false;
+        }
+
+        $revision = ltrim($revision, '0');
+        $applied  = ltrim($applied, '0');
+
+        return strlen($revision) !== strlen($applied) ? strlen($revision) < strlen($applied) : strcmp($revision, $applied) < 0;
+    }
+
+    private static function isRevision($value): bool
+    {
+        return is_string($value) && preg_match('/\A[0-9]{1,32}\z/', $value) === 1;
+    }
+
+    /**
+     * What a payment's state does to its order in its current status, and what is kept of it: [new status or null, note or
+     * null, the state decided (kept on the payment row), the notes as they are to be kept, why neither status nor note].
+     * Each goes forward, from a status the order can be in before it:
+     *   paid              the success status: only for an order still waiting for its payment, and only where the captured
+     *                     amount covers what the order is owed now, in its currency; a capture that does not (none, short,
+     *                     in another currency) is decided pending, never paid
+     *   refunded          the refunded status (a refund in full), from any other status
+     *   dispute_lost      the failed status, but for an order refunded, failed or cancelled already
+     *   failed, expired   the failed status; canceled, the cancelled status: only for an order still waiting for its payment
+     *   dispute_open      a note in the order's history, once for each dispute of the payment
+     *   partially_refunded  a note in the order's history, once for each amount refunded of the payment
+     *   pending           nothing yet
+     *
+     * @param array $due   amountDue()'s: what the order is owed now
+     * @param array $notes The notes the order's payment row keeps: each kind's value when its note was written
+     */
+    private function decide(string $state, string $current, array $payment, array $due, array $notes): array
+    {
+        $success    = $this->getStatusCode('success', 'C');
+        $refunded   = $this->getStatusCode('refunded', 'R');
+        $failed     = $this->getStatusCode('failed', 'X');
+        $cancelled  = $this->getStatusCode('cancelled', 'X');
+        $awaiting   = $this->isAwaitingPayment($current);
+        $notWaiting = "its status {$current} is not waiting for payment";
+
+        // A dispute's note is written once while it is open: once it is not, the next one to open is noted again.
+        if ($state !== 'dispute_open') {
+            unset($notes['dispute']);
+        }
+
+        switch ($state) {
+            case 'paid':
+                $short = self::shortOfOrder($payment, $due);
+
+                if ($short !== '') {
+                    return [null, null, 'pending', $notes, $short];
+                }
+
+                return $awaiting ? [$success, null, 'paid', $notes, ''] : [null, null, 'paid', $notes, $notWaiting];
+
+            case 'refunded':
+                return $current === $refunded ? [null, null, $state, $notes, 'refunded already'] : [$refunded, null, $state, $notes, ''];
+
+            case 'dispute_lost':
+                return in_array($current, [$refunded, $failed, $cancelled], true)
+                    ? [null, null, $state, $notes, "its status {$current} has ended already"]
+                    : [$failed, null, $state, $notes, ''];
+
+            case 'failed':
+            case 'expired':
+                return $awaiting ? [$failed, null, $state, $notes, ''] : [null, null, $state, $notes, $notWaiting];
+
+            case 'canceled':
+                return $awaiting ? [$cancelled, null, $state, $notes, ''] : [null, null, $state, $notes, $notWaiting];
+
+            case 'dispute_open':
+                return self::noteOnce($notes, 'dispute', 'open', vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_OPEN', $payment['paymentId']),
+                    $state);
+
+            case 'partially_refunded':
+                $amount = self::money($payment['refundedAmount']);
+
+                return self::noteOnce($notes, 'refund', $amount, vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_PARTIAL_REFUND', $amount,
+                    $payment['paymentId']), $state);
+
+            default:
+                return [null, null, 'pending', $notes, 'it changes nothing yet'];
+        }
+    }
+
+    /**
+     * A note of a kind, once for each value of it (the dispute's state, the amount refunded): decide()'s answer, with the
+     * value kept among the notes only where the note is written.
+     */
+    private static function noteOnce(array $notes, string $kind, string $value, string $note, string $state): array
+    {
+        if (($notes[$kind] ?? null) === $value) {
+            return [null, null, $state, $notes, 'noted already'];
+        }
+
+        $notes[$kind] = $value;
+
+        return [null, $note, $state, $notes, ''];
+    }
+
+    /** The comment of a status change: the state, the gateway, its transaction id and the payment. */
+    private function statusComment(string $trigger, string $state, array $payment): string
+    {
+        $gateway       = is_string($payment['gateway']['type'] ?? null) ? $payment['gateway']['type'] : '';
+        $transactionId = is_string($payment['gateway']['transactionId'] ?? null) ? $payment['gateway']['transactionId'] : '';
+
+        return "Status changed by PaymentHood {$trigger}. State: {$state}."
+            . ($gateway !== '' ? " Gateway: {$gateway}." : '')
+            . ($transactionId !== '' ? " TxID: {$transactionId}." : '')
+            . ' PaymentID: ' . $payment['paymentId'] . '.';
+    }
+
+    /**
+     * Run $change with the order's row as it is now (its status, its payment method, its total and its payment
+     * currency), read under the lock of the row (SELECT ... FOR UPDATE, in a transaction), so what it decides on is what
+     * it writes over. Nothing is asked of PaymentHood under it: the lock is short. The change commits with the lock's
+     * release; a failure rolls it back and is thrown.
+     *
+     * @param callable $change fn(array $locked): void
+     */
+    private function underOrderLock(int $orderId, callable $change): void
+    {
+        $db = Factory::getDbo();
+        $db->transactionStart();
+
+        try {
+            $row = $db->setQuery(
+                'SELECT ' . implode(', ', $db->quoteName(['order_status', 'virtuemart_paymentmethod_id', 'order_total', 'payment_currency_id']))
+                . ' FROM ' . $db->quoteName('#__virtuemart_orders')
+                . ' WHERE ' . $db->quoteName('virtuemart_order_id') . ' = ' . $orderId . ' FOR UPDATE'
+            )->loadAssoc();
+
+            if (!is_array($row)) {
+                throw new \RuntimeException('Order ' . $orderId . ' was not found.');
+            }
+
+            $change([
+                'order_status'                => (string) ($row['order_status'] ?? ''),
+                'virtuemart_paymentmethod_id' => (int) ($row['virtuemart_paymentmethod_id'] ?? 0),
+                'order_total'                 => (string) ($row['order_total'] ?? '0'),
+                'payment_currency_id'         => (int) ($row['payment_currency_id'] ?? 0),
+            ]);
+            $db->transactionCommit();
+        } catch (\Throwable $e) {
+            $db->transactionRollback();
+            throw $e;
+        }
+    }
+
+    /** The statuses of a payment of version 2; any other, or none, is one this version does not know. */
+    private const STATUSES = ['created', 'pending', 'authorized', 'captured', 'failed', 'canceled', 'expired'];
+
+    /** Whether a payment's status is one of version 2's that this version knows. */
+    private static function statusKnown(array $payment): bool
+    {
+        return is_string($payment['status'] ?? null) && in_array($payment['status'], self::STATUSES, true);
+    }
+
+    /**
+     * What a payment of version 2 is for its order, whose currency is $currency:
+     *   'paid'                captured and ready to fulfil (no review hold, refund, open or lost dispute, or unknown outcome)
+     *   'refunded'            captured, and refunded in full
+     *   'dispute_lost'        captured, with a lost dispute
+     *   'dispute_open'        captured, with an open dispute
+     *   'partially_refunded'  captured, with a part refunded
+     *   'failed', 'canceled', 'expired'  ended unpaid
+     *   'pending'             not paid yet (created, pending, authorized), or captured and held back (held for review, a
+     *                         refund on its way, an outcome a person checks), which changes nothing yet
+     *   'unknown'             a status this version does not know, or none: nothing is done with it
+     * A refund is weighed against the captured amount alone, both in the order's currency and in the strict form of
+     * version 2's money (centsOf()): one that is not tells nothing of the whole, and moves nothing.
+     */
+    private static function stateOf(array $payment, string $currency): string
+    {
+        if (!self::statusKnown($payment)) {
+            return 'unknown';
+        }
+
+        $status = $payment['status'];
+
+        if ($status === 'captured') {
+            $captured = self::centsIn($payment['capturedAmount'] ?? null, $currency);
+            $refunded = self::centsIn($payment['refundedAmount'] ?? null, $currency);
+            $dispute  = is_array($payment['dispute'] ?? null) ? ($payment['dispute']['status'] ?? null) : null;
+            $refund   = $captured !== null && $refunded !== null ? $refunded : '0';
+
+            if ($refund !== '0' && $captured !== '0' && self::compareCents($refund, $captured) >= 0) {
+                return 'refunded';
+            }
+
+            if ($dispute === 'lost') {
+                return 'dispute_lost';
+            }
+
+            if ($dispute === 'open') {
+                return 'dispute_open';
+            }
+
+            if ($refund !== '0') {
+                return 'partially_refunded';
+            }
+
+            return ($payment['readyForFulfillment'] ?? false) === true ? 'paid' : 'pending';
+        }
+
+        return in_array($status, ['failed', 'canceled', 'expired'], true) ? $status : 'pending';
+    }
+
+    /**
+     * Why a payment's captured amount does not cover what the order is owed now, '' where it does: in the order's
+     * currency, at least its total in it. A payment with no captured amount in the strict form covers nothing.
+     *
+     * @param array $due amountDue()'s
+     */
+    private static function shortOfOrder(array $payment, array $due): string
+    {
+        $captured = $payment['capturedAmount'] ?? null;
+        $cents    = self::centsOf($captured);
+
+        if ($cents === null) {
+            return 'the payment has no captured amount (a decimal string of at most two decimals, in a currency)';
+        }
+
+        if ($captured['currency'] !== $due['currency']) {
+            return 'the captured amount is in ' . $captured['currency'] . ', not in ' . $due['currency'] . ', which the order is owed in';
+        }
+
+        $owed = self::centsOf($due);
+
+        return $owed !== null && $owed !== '0' && self::compareCents($cents, $owed) >= 0
+            ? ''
+            : 'the captured amount does not cover what the order is owed now, ' . $due['value'] . ' ' . $due['currency'];
+    }
+
+    /**
+     * What an order is owed: its total (in the vendor's currency) in the method's payment currency for the order, as the
+     * pay step charges it. ['value' => a decimal string of two decimals, 'currency' => its ISO 4217 code]
+     *
+     * @param mixed $orderTotal        The order's order_total
+     * @param mixed $paymentCurrencyId The order's payment_currency_id
+     */
+    private function amountDue($method, $orderTotal, $paymentCurrencyId): array
+    {
+        $method = clone $method;
+        self::getPaymentCurrency($method, $paymentCurrencyId);
+        $total = vmPSPlugin::getAmountInCurrency($orderTotal, $method->payment_currency);
+
+        return [
+            'value'    => number_format(round((float) ($total['value'] ?? 0), 2), 2, '.', ''),
+            'currency' => (string) shopFunctions::getCurrencyByID($method->payment_currency, 'currency_code_3'),
+        ];
+    }
+
+    /**
+     * A money object's amount in minor units (cents), as a string of digits ('0' for none): null unless it is version 2's
+     * strict form, a value that is a decimal string of digits with at most two decimals (no sign, no exponent, never a
+     * number) and a currency of three capitals.
+     */
+    private static function centsOf($money): ?string
+    {
+        if (!is_array($money) || !is_string($money['value'] ?? null) || !is_string($money['currency'] ?? null)
+            || preg_match('/\A[A-Z]{3}\z/', $money['currency']) !== 1
+            || preg_match('/\A([0-9]{1,15})(?:\.([0-9]{1,2}))?\z/', $money['value'], $parts) !== 1) {
+            return null;
+        }
+
+        $cents = ltrim($parts[1] . str_pad($parts[2] ?? '', 2, '0'), '0');
+
+        return $cents === '' ? '0' : $cents;
+    }
+
+    /** centsOf() of a money object in $currency alone, else null. */
+    private static function centsIn($money, string $currency): ?string
+    {
+        return is_array($money) && ($money['currency'] ?? null) === $currency ? self::centsOf($money) : null;
+    }
+
+    /** -1, 0 or 1 as cents $a are fewer than, as many as, or more than cents $b (centsOf()'s, of any length). */
+    private static function compareCents(string $a, string $b): int
+    {
+        return strlen($a) !== strlen($b) ? (strlen($a) < strlen($b) ? -1 : 1) : (strcmp($a, $b) <=> 0);
+    }
+
+    /** A money object in the strict form as a note says it: "2.50 EUR". */
+    private static function money(array $money): string
+    {
+        $cents = str_pad((string) self::centsOf($money), 3, '0', STR_PAD_LEFT);
+
+        return substr($cents, 0, -2) . '.' . substr($cents, -2) . ' ' . $money['currency'];
+    }
+
+    /** Whether an answer is a payment of version 2 of this id, with its status. */
+    private static function isPayment($json, string $paymentId): bool
+    {
+        return is_array($json) && ($json['paymentId'] ?? null) === $paymentId && is_string($json['status'] ?? null) && $json['status'] !== '';
+    }
+
+    /** Whether an answer is a payment of version 2 with this reference: an id, a status and the reference. */
+    private static function isPaymentOf($json, string $referenceId): bool
+    {
+        return is_array($json) && is_string($json['paymentId'] ?? null) && $json['paymentId'] !== ''
+            && ($json['referenceId'] ?? null) === $referenceId && is_string($json['status'] ?? null) && $json['status'] !== '';
     }
 
     /**
@@ -1260,28 +2160,119 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     // =========================================================================
-    // API factory + credentials (global #__extensions params)
+    // The order's payment, recorded on the plugin table
     // =========================================================================
 
-    private function api(?string $appId = null, ?string $token = null): ApiClient
+    /**
+     * The payment bound to the order: the latest row of the plugin table for the order that names one, or null. A failure
+     * to read throws: "none yet" and "could not be read" are not the same answer.
+     *
+     * @return array|null ['row' => int, 'payment_id' => string, 'app_id' => string, 'state' => string (the state last
+     *                    decided, '' before the first), 'revision' => string (its read's revision, '' where none),
+     *                    'notes' => array (each kind's value when its note was written), 'cart_emptied' => string ('' until
+     *                    the cart was emptied), 'owed' => float, 'currency' => string]
+     */
+    private function recordedPayment(int $orderId): ?array
     {
-        if ($appId === null || $token === null) {
-            $creds = $this->getActiveCredentials();
-            $appId = $creds['app_id'];
-            $token = $creds['token'];
+        $db    = Factory::getDbo();
+        $query = $db->getQuery(true)
+            ->select($db->quoteName(['id', 'paymenthood_payment_id', 'paymenthood_app_id', 'paymenthood_payment_state',
+                'paymenthood_revision', 'paymenthood_notes', 'paymenthood_cart_emptied', 'payment_order_total', 'payment_currency']))
+            ->from($db->quoteName($this->_tablename))
+            ->where($db->quoteName('virtuemart_order_id') . ' = ' . $orderId)
+            ->where($db->quoteName('paymenthood_payment_id') . ' <> ' . $db->quote(''))
+            ->order($db->quoteName('id') . ' DESC')
+            ->setLimit(1);
+        $db->setQuery($query);
+        $row = $db->loadAssoc();
+
+        if (!is_array($row)) {
+            return null;
         }
-        return new ApiClient(
-            self::PAYMENT_APP_API_URL,
-            self::PAYMENT_API_URL,
-            (string) $appId,
-            (string) $token,
-            [$this, 'log']
-        );
+
+        $notes = json_decode((string) ($row['paymenthood_notes'] ?? ''), true);
+
+        return [
+            'row'          => (int) $row['id'],
+            'payment_id'   => (string) $row['paymenthood_payment_id'],
+            'app_id'       => (string) ($row['paymenthood_app_id'] ?? ''),
+            'state'        => (string) ($row['paymenthood_payment_state'] ?? ''),
+            'revision'     => (string) ($row['paymenthood_revision'] ?? ''),
+            'notes'        => is_array($notes) ? array_filter($notes, 'is_string') : [],
+            'cart_emptied' => (string) ($row['paymenthood_cart_emptied'] ?? ''),
+            'owed'         => (float) ($row['payment_order_total'] ?? 0),
+            'currency'     => (string) ($row['payment_currency'] ?? ''),
+        ];
     }
 
     /**
-     * Read the GLOBAL Joomla plugin params (folder='vmpayment') from #__extensions
-     * and resolve the active (sandbox/live) credentials.
+     * Write what was applied on the order's payment row: the state decided, the read's revision (where it is one, as
+     * version 2 writes them), the notes written, the gateway's transaction id, the payment as kept.
+     */
+    private function updatePaymentRow(int $rowId, string $decided, array $payment, array $notes): bool
+    {
+        $db    = Factory::getDbo();
+        $query = $db->getQuery(true)
+            ->update($db->quoteName($this->_tablename))
+            ->set($db->quoteName('paymenthood_payment_state') . ' = ' . $db->quote($decided))
+            ->set($db->quoteName('paymenthood_notes') . ' = ' . $db->quote($notes === [] ? '' : (string) json_encode($notes, JSON_UNESCAPED_SLASHES)))
+            ->set($db->quoteName('paymenthood_fullresponse') . ' = ' . $db->quote(self::kept($payment)))
+            ->where($db->quoteName('id') . ' = ' . $rowId);
+
+        if (self::isRevision($payment['revision'] ?? null)) {
+            $query->set($db->quoteName('paymenthood_revision') . ' = ' . $db->quote($payment['revision']));
+        }
+
+        $transactionId = $payment['gateway']['transactionId'] ?? null;
+        if (is_string($transactionId) && $transactionId !== '') {
+            $query->set($db->quoteName('paymenthood_transaction_id') . ' = ' . $db->quote($transactionId));
+        }
+
+        $db->setQuery($query);
+
+        return $db->execute() !== false;
+    }
+
+    /**
+     * The payment as the plugin table keeps it: its JSON, with no secret of a form the plugin knows in it, a link
+     * carrying the buyer's proof among them.
+     */
+    private static function kept(array $payment): string
+    {
+        return PaymentHelper::scrub((string) json_encode($payment, JSON_UNESCAPED_SLASHES));
+    }
+
+    // =========================================================================
+    // API factory + credentials (global #__extensions params)
+    // =========================================================================
+
+    /**
+     * The client of an app: the active app's, unless another app's id and key are given (an event's, a payment's).
+     */
+    private function api(?string $appId = null, ?string $key = null): ApiClient
+    {
+        if ($appId === null || $key === null) {
+            $creds = $this->getActiveCredentials();
+            $appId = $creds['app_id'];
+            $key   = $creds['token'];
+        }
+
+        return new ApiClient((string) $appId, (string) $key, [$this, 'log']);
+    }
+
+    /** The plugin's global settings and its connection, read once per request (ConnectionStore::read()). */
+    private function settings(): array
+    {
+        if ($this->settings === null) {
+            $this->settings = ConnectionStore::read();
+        }
+
+        return $this->settings;
+    }
+
+    /**
+     * The active (sandbox/live) app, as the settings form's sandbox choice names it: its id and its shop's key, whether
+     * the connection is one to take payments with, and the site's public address.
      */
     public function getActiveCredentials(): array
     {
@@ -1289,79 +2280,129 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return $this->activeCredentials;
         }
 
-        $config    = $this->loadGlobalParams();
-        $isSandbox = (int) ($config['sandbox'] ?? 1) === 1;
-        $prefix    = $isSandbox ? 'sandbox_' : 'live_';
+        $settings   = $this->settings();
+        $connection = $settings['connection'];
+        $isSandbox  = self::isSandboxMode($settings['params']);
+        $prefix     = $isSandbox ? 'sandbox_' : 'live_';
 
         $this->activeCredentials = [
-            'mode'                   => $isSandbox ? 'sandbox' : 'live',
-            'app_id'                 => (string) ($config[$prefix . 'app_id'] ?? ''),
-            'token'                  => (string) ($config[$prefix . 'token'] ?? ''),
-            'webhook_secret'         => (string) ($config[$prefix . 'webhook_secret'] ?? ''),
-            'webhook_signing_secret' => (string) ($config[$prefix . 'webhook_signing_secret'] ?? ''),
-            'sandbox_flag'           => $isSandbox,
+            'mode'         => $isSandbox ? 'sandbox' : 'live',
+            'app_id'       => (string) ($connection[$prefix . 'app_id'] ?? ''),
+            'token'        => (string) ($connection[$prefix . 'token'] ?? ''),
+            'usable'       => $settings['legacy'] === [] && ConnectionStore::isV2($connection),
+            'events'       => ($connection[$prefix . 'events'] ?? '') === '1',
+            'site_url'     => ConnectService::siteUrl($connection),
+            'sandbox_flag' => $isSandbox,
         ];
 
         return $this->activeCredentials;
     }
 
+    /**
+     * Whether the shop has no connection to make a call with: none, or none of the merchant API version 2 whole (both
+     * keys, both events' tokens and both signing secrets), or tokens of version 1 left anywhere, which no call is made
+     * with.
+     */
     public function needsSetup(): bool
     {
         $creds = $this->getActiveCredentials();
-        return empty($creds['app_id']) || empty($creds['token']);
+        return !$creds['usable'] || $creds['app_id'] === '';
     }
 
     /**
-     * Read the plugin's global settings directly from #__extensions
-     * (folder changed from 'payment' to 'vmpayment'): the sandbox/live choice from the
-     * settings form's params JSON, and the connection (app ids, API keys, webhook secrets),
-     * which ConnectionStore keeps outside that form.
+     * Why the checkout does not offer PaymentHood and no payment may start, '' where it may: a connection to make calls
+     * with, whose active app's shop the connect subscribed to its events, and a plugin table with every column a payment is
+     * bound and applied with. Where the events step failed, no payment starts until a connect redoes it: a payment whose
+     * events never reach the shop changes its order only if the buyer comes back.
      */
-    private function loadGlobalParams(): array
+    private function whyNoPayment(): string
     {
-        try {
-            $db    = Factory::getDbo();
-            $query = $db->getQuery(true)
-                ->select($db->quoteName('params'))
-                ->from($db->quoteName('#__extensions'))
-                ->where($db->quoteName('element') . ' = ' . $db->quote('paymenthood'))
-                ->where($db->quoteName('type')    . ' = ' . $db->quote('plugin'))
-                ->where($db->quoteName('folder')  . ' = ' . $db->quote('vmpayment'));
-            $db->setQuery($query);
-            $json = (string) $db->loadResult();
-            $arr  = json_decode($json, true);
-
-            // Of the form's params only the sandbox/live choice is used here. A connection that a
-            // version up to 2.0.13 left there is carried over to its new place by ConnectionStore::load().
-            $settings = ['sandbox' => is_array($arr) ? ($arr['sandbox'] ?? 1) : 1];
-
-            return $settings + ConnectionStore::load();
-        } catch (\Throwable $e) {
-            $this->log('loadGlobalParams error: ' . $e->getMessage(), 'error', 'creds.read');
-            return [];
+        if ($this->needsSetup()) {
+            return 'the shop is not connected to PaymentHood';
         }
+
+        if (!$this->getActiveCredentials()['events']) {
+            return 'the ' . $this->getActiveCredentials()['mode'] . ' app\'s shop is not subscribed to its events: connect again';
+        }
+
+        if ($this->missingColumns === false) {
+            $this->missingColumns = PaymentTable::missingColumns();
+        }
+
+        if ($this->missingColumns !== []) {
+            return 'the plugin\'s table ' . ($this->missingColumns === null ? 'is not there, or could not be read'
+                : 'lacks the columns ' . implode(', ', $this->missingColumns)) . ': save one of its payment methods, which adds them';
+        }
+
+        return '';
+    }
+
+    /** Whether the settings form's sandbox choice is on: a store not set takes sandbox payments. */
+    private static function isSandboxMode(array $params): bool
+    {
+        return (int) ($params['sandbox'] ?? 1) === 1;
+    }
+
+    /**
+     * The app of a connection with this id: appOfMode()'s, or null for an app it is not connected to (any more).
+     */
+    private static function appOf(array $connection, string $appId): ?array
+    {
+        foreach (['live', 'sandbox'] as $mode) {
+            if ($appId !== '' && ($connection[$mode . '_app_id'] ?? '') === $appId) {
+                return self::appOfMode($connection, $mode);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The app of a connection of a kind: ['mode' => 'live'|'sandbox', 'app_id', 'token' (its shop's key),
+     * 'signing_secret', 'events' (whether the connect subscribed its shop to its events)].
+     */
+    private static function appOfMode(array $connection, string $mode): array
+    {
+        return [
+            'mode'           => $mode,
+            'app_id'         => (string) ($connection[$mode . '_app_id'] ?? ''),
+            'token'          => (string) ($connection[$mode . '_token'] ?? ''),
+            'signing_secret' => (string) ($connection[$mode . '_webhook_signing_secret'] ?? ''),
+            'events'         => ($connection[$mode . '_events'] ?? '') === '1',
+        ];
+    }
+
+    /** Whether an app's payments may change orders: the live app's always, the sandbox app's in sandbox mode alone. */
+    private static function appActs(array $app, bool $sandboxMode): bool
+    {
+        return $app['mode'] === 'live' || $sandboxMode;
+    }
+
+    /**
+     * Log an unexpected failure by its class and place alone: a database or an HTTP error's message may quote its
+     * statement or its request.
+     */
+    private function logFailure(string $stage, string $what, \Throwable $e): void
+    {
+        $this->log(sprintf('%s | exception=%s at=%s:%d', $what, get_class($e), basename($e->getFile()), $e->getLine()), 'error', $stage);
     }
 
     // =========================================================================
     // VirtueMart order DB helpers
     // =========================================================================
 
+    /**
+     * The order with its buyer, as the bill-to address names them: what the payment's customer is made of.
+     */
     private function loadVmOrder(int $orderId): ?object
     {
         try {
             $db    = Factory::getDbo();
             $order = $db->setQuery(
-                'SELECT o.*, ui.first_name, ui.last_name, ui.email, ui.phone_1,'
-                . ' ui.address_1, ui.zip, ui.city,'
-                . ' c.country_2_code AS country_code, c.country_name,'
-                . ' cu.currency_code_3 AS currency_code'
+                'SELECT o.*, ui.first_name, ui.last_name, ui.email, ui.phone_1'
                 . ' FROM `#__virtuemart_orders` o'
                 . ' LEFT JOIN `#__virtuemart_order_userinfos` ui'
                 . '   ON ui.virtuemart_order_id = o.virtuemart_order_id AND ui.address_type = \'BT\''
-                . ' LEFT JOIN `#__virtuemart_countries` c'
-                . '   ON c.virtuemart_country_id = ui.virtuemart_country_id'
-                . ' LEFT JOIN `#__virtuemart_currencies` cu'
-                . '   ON cu.virtuemart_currency_id = o.user_currency_id'
                 . ' WHERE o.`virtuemart_order_id` = ' . (int) $orderId
             )->loadObject();
             return $order ?: null;
@@ -1369,29 +2410,6 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $this->log('loadVmOrder error: ' . $e->getMessage(), 'error', 'order.load');
             return null;
         }
-    }
-
-    private function getVmCurrencyCode(object $order): string
-    {
-        if (!empty($order->currency_code)) {
-            return (string) $order->currency_code;
-        }
-        try {
-            $db     = Factory::getDbo();
-            $currId = (int) ($order->user_currency_id ?? $order->virtuemart_currency_id ?? 0);
-            if ($currId > 0) {
-                $code = $db->setQuery(
-                    'SELECT `currency_code_3` FROM `#__virtuemart_currencies`'
-                    . ' WHERE `virtuemart_currency_id` = ' . $currId
-                )->loadResult();
-                if ($code) {
-                    return (string) $code;
-                }
-            }
-        } catch (\Exception $e) {
-            // ignore
-        }
-        return 'USD';
     }
 
     /**
@@ -1415,97 +2433,47 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Build the hosted payment payload.
-     * Uses a single consolidated line item so the API validation holds exactly:
-     *   paymentAmount = netSubtotal + tax + shipping - discount
+     * The order's payment request (POST /v2/apps/{appId}/payments): the order's id as its reference and as its order,
+     * the amount in the payment currency, automatic capture, its customer, and the buyer's return address. null for an
+     * order of nothing to pay.
+     *
+     * The customer is the shop's own id of the buyer: USER-<VirtueMart user id>, or for a guest guest-<order id>, the same
+     * at each try of the order, so the order's request sent again is the same input. With it go the names, the e-mail and
+     * the telephone of the bill-to address; the telephone only in E.164, which is the one form PaymentHood keeps. Every
+     * field PaymentHood does not know is refused, so nothing else is sent.
      */
-    private function buildHostedPaymentPayload(object $order, string $returnUrl, string $webhookUrl, string $cancelUrl): ?array
+    private function buildPaymentRequest(object $order, float $amount, string $currency, string $returnUrl): ?array
     {
-        $orderId       = (int) ($order->virtuemart_order_id ?? 0);
-        $paymentAmount = round((float) ($order->order_total ?? 0), 2);
+        $orderId = (int) ($order->virtuemart_order_id ?? 0);
+        $amount  = round($amount, 2);
 
-        if ($paymentAmount <= 0) {
+        if ($amount <= 0) {
             return null;
         }
 
-        $tax      = round((float) ($order->order_tax      ?? 0), 2);
-        $shipping = round((float) ($order->order_shipment ?? 0), 2);
-        $discount = round(abs((float) ($order->order_discount ?? 0)), 2);
+        $userId   = (int) ($order->virtuemart_user_id ?? 0);
+        $customer = ['customerId' => $userId > 0 ? 'USER-' . $userId : 'guest-' . $orderId];
 
-        // Net subtotal so the rule holds exactly:
-        //   paymentAmount = netSubtotal + tax + shipping - discount
-        $netSubtotal = round($paymentAmount - $tax - $shipping + $discount, 2);
-
-        // Safety: if discount exceeds goods, collapse to a single net line.
-        if ($netSubtotal < 0) {
-            $netSubtotal = $paymentAmount;
-            $tax = $shipping = $discount = 0.0;
+        foreach (['givenName' => 'first_name', 'familyName' => 'last_name', 'email' => 'email'] as $field => $column) {
+            $value = trim((string) ($order->$column ?? ''));
+            if ($value !== '') {
+                $customer[$field] = $value;
+            }
         }
 
-        $currencyCode = $this->getVmCurrencyCode($order);
-        $firstName    = (string) ($order->first_name  ?? 'Guest');
-        $lastName     = (string) ($order->last_name   ?? '');
-        $email        = (string) ($order->email        ?? '');
-        $phone        = (string) ($order->phone_1      ?? '');
-        $address      = (string) ($order->address_1    ?? '');
-        $zip          = (string) ($order->zip          ?? '');
-        $city         = (string) ($order->city         ?? '');
-        $country      = (string) ($order->country_name ?? '');
-        $countryCode  = (string) ($order->country_code ?? '');
-
-        $userId     = (int) ($order->virtuemart_user_id ?? 0);
-        $customerId = $userId > 0 ? 'USER-' . $userId : PaymentHelper::generateUuid();
+        $telephone = PaymentHelper::e164((string) ($order->phone_1 ?? ''));
+        if ($telephone !== null) {
+            $customer['telephone'] = $telephone;
+        }
 
         return [
-            'referenceId'                => (string) $orderId,
-            'amount'                     => $paymentAmount,
-            'currency'                   => $currencyCode,
-            'autoCapture'                => true,
-            'showPayRecurringInCheckout' => false,
-            'returnUrl'                  => $returnUrl,
-            'webhookUrl'                 => $webhookUrl,
-            'cancelUrl'                  => $cancelUrl,
-            'customerOrder' => [
-                'customer' => [
-                    'customerId'         => $customerId,
-                    'accountCreatedTime' => null,
-                    'firstName'          => $firstName,
-                    'lastName'           => $lastName,
-                    'email'              => $email,
-                    'phoneNumber'        => $phone,
-                    'mobileNumber'       => $phone,
-                    'address' => [
-                        'streetAddressLine1' => $address,
-                        'streetAddressLine2' => '',
-                        'zipCode'            => $zip,
-                        'city'               => $city,
-                        'state'              => '',
-                        'country'            => $country,
-                        'countryCode'        => $countryCode,
-                    ],
-                ],
-                'orderId'     => (string) $orderId,
-                'description' => 'Order #' . $orderId,
-                'customId'    => null,
-                'amount' => [
-                    'total'            => $netSubtotal,
-                    'handling'         => 0,
-                    'insurance'        => 0,
-                    'discount'         => $discount,
-                    'shipping'         => $shipping,
-                    'shippingDiscount' => 0,
-                    'totalTax'         => $tax,
-                ],
-                'items' => [[
-                    'name'        => 'Order #' . $orderId,
-                    'description' => '',
-                    'amount'      => $netSubtotal,
-                    'quantity'    => 1,
-                    'tax'         => $tax,
-                    'sku'         => (string) $orderId,
-                    'category'    => 'PhysicalGoods',
-                ]],
-            ],
+            'referenceId' => (string) $orderId,
+            // Two decimals: every currency PaymentHood takes has them.
+            'amount'      => ['value' => number_format($amount, 2, '.', ''), 'currency' => $currency],
+            'captureMode' => 'automatic',
+            'customer'    => $customer,
+            'order'       => ['id' => (string) $orderId, 'description' => 'Order #' . $orderId],
+            'returnUrl'   => $returnUrl,
         ];
     }
 
@@ -1513,16 +2481,25 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     // Frontend result card rendering (ported from the original plugin)
     // =========================================================================
 
+    /**
+     * @param string $paymentState  The payment's state (stateOf()), 'paid' only for an order confirmed here, '' where none
+     *                              was read
+     * @param string $redirectUrl   A checkout session's link, for the "Continue Payment" of a payment not paid yet
+     * @param bool   $pageNotOpened Whether the payment page could not be opened for an order still waiting for its
+     *                              payment (its payment not read, or no session made): the buyer is asked to try again,
+     *                              never told it failed
+     */
     private function renderResultCard(
         string $paymentState,
         int    $orderId,
         float  $amount,
         string $currencyCode,
         string $redirectUrl,
-        bool   $isSandbox
+        bool   $isSandbox,
+        bool   $pageNotOpened = false
     ): string {
-        $isConfirmed = ($paymentState === 'captured');
-        $isFailed    = in_array($paymentState, ['failed', 'disputed', 'refunded'], true);
+        $isConfirmed = ($paymentState === 'paid');
+        $isFailed    = in_array($paymentState, ['failed', 'canceled', 'expired', 'dispute_lost', 'refunded'], true);
 
         if ($isConfirmed) {
             $gradFrom  = '#0f172a'; $gradTo = '#1e3a5f';
@@ -1567,8 +2544,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 . '<path d="M12 17h.01"/></svg>Sandbox</span>';
         }
 
-        // "Continue Payment" only makes sense for a non-terminal payment (e.g. pending).
-        // Hide it for terminal states: captured, failed, disputed, refunded.
+        // "Continue Payment" only makes sense for a payment not paid yet, which got a checkout session.
+        // Hide it for terminal states: paid, failed, canceled, expired, a lost dispute, refunded.
         $isTerminal  = $isConfirmed || $isFailed;
         $continueBtn = '';
         if (!$isTerminal && $redirectUrl !== '') {
@@ -1577,13 +2554,17 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor"'
                 . ' stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">'
                 . '<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>Continue Payment</a></div>';
+        } elseif (!$isTerminal && $pageNotOpened) {
+            // Nothing is known to have failed: the buyer tries again, for the same order.
+            $continueBtn = '<div class="phrc-actions"><p class="phrc-sub" style="color:#475569">'
+                . htmlspecialchars(vmText::_('VMPAYMENT_PAYMENTHOOD_PAGE_NOT_OPENED'), ENT_QUOTES, 'UTF-8') . '</p></div>';
         }
 
         // Embed the logo as base64 so it always loads (no URL / scheme / cache issues).
         // The "dark" variant is the white logo, for the dark gradient header.
         $logoFile = JPATH_PLUGINS . '/vmpayment/paymenthood/media/images/logos/paymenthood-logo-dark.png';
         $logoImg  = is_file($logoFile)
-            ? '<img class="phrc-logo" alt="Paymenthood" src="data:image/png;base64,'
+            ? '<img class="phrc-logo" alt="PaymentHood" src="data:image/png;base64,'
                 . base64_encode((string) file_get_contents($logoFile)) . '">'
             : '';
 
@@ -1628,7 +2609,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             . '<div class="phrc-rows">'
             . '<div class="phrc-row"><span class="phrc-lbl">Order ID</span><span class="phrc-val">' . $sandboxHtml . '#' . $orderId . '</span></div>'
             . '<div class="phrc-row"><span class="phrc-lbl">Date</span><span class="phrc-val">' . date('Y-m-d H:i') . '</span></div>'
-            . '<div class="phrc-row"><span class="phrc-lbl">Payment Method</span><span class="phrc-val">Paymenthood</span></div>'
+            . '<div class="phrc-row"><span class="phrc-lbl">Payment Method</span><span class="phrc-val">PaymentHood</span></div>'
             . '</div>'
             . '<div class="phrc-badge" style="background:' . $badgeBg . '">'
             . '<span class="phrc-dot" style="background:' . $dotColor . '"></span>' . $badgeEsc
