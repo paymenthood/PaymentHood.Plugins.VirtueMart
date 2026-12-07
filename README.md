@@ -1,8 +1,8 @@
-# Paymenthood — VirtueMart Payment Plugin
+# PaymentHood — VirtueMart Payment Plugin
 
-A VirtueMart payment plugin that integrates **Paymenthood** checkout with
+A VirtueMart payment plugin that integrates **PaymentHood** checkout with
 **VirtueMart on Joomla 4 / 5**. Shoppers can pay with any provider you connect in your
-Paymenthood dashboard, and you switch providers without changing your store.
+PaymentHood dashboard, and you switch providers without changing your store.
 
 | Item | Value |
 | --- | --- |
@@ -16,10 +16,10 @@ Paymenthood dashboard, and you switch providers without changing your store.
 
 ## Features
 
-- Built on Paymenthood's [merchant API version 2](https://www.paymenthood.com/developer/v2/).
+- Built on PaymentHood's [merchant API version 2](https://www.paymenthood.com/developer/v2/).
 - Hosted-page checkout — PCI-friendly redirect flow.
 - Multi-provider checkout — offer every provider you connect, in one place.
-- One-click connect to a Paymenthood project — no manual API keys.
+- One-click connect to a PaymentHood project — no manual API keys.
 - Sandbox + Live credentials stored side by side; switch with one toggle.
 - Payment events, server to server, checked by their `Bearer` token and their Standard Webhooks signature.
 - A return page that acts on an order only for its buyer.
@@ -32,25 +32,25 @@ Paymenthood dashboard, and you switch providers without changing your store.
 ## Installation
 
 1. Install the plugin zip via **System → Install → Extensions** in Joomla.
-2. Enable it at **System → Plugins → "VM Payment - Paymenthood"** (group `vmpayment`).
-3. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**, sign in to the Paymenthood console and choose the project this shop belongs to — the sandbox and live keys (and the events' secrets) are stored, and Paymenthood is told where to send the shop's payment events. See [Connecting the shop](#connecting-the-shop).
-4. In **VirtueMart → Shop → Payment Methods**, create a payment method that uses Paymenthood and, optionally, map order states and the accepted currency.
+2. Enable it at **System → Plugins → "VM Payment - PaymentHood"** (group `vmpayment`).
+3. In **System → Plugins → VM Payment - PaymentHood**, click **Connect to PaymentHood**, sign in to the PaymentHood console and choose the project this shop belongs to — the sandbox and live keys (and the events' secrets) are stored, and PaymentHood is told where to send the shop's payment events. See [Connecting the shop](#connecting-the-shop).
+4. In **VirtueMart → Shop → Payment Methods**, create a payment method that uses PaymentHood and, optionally, map order states and the accepted currency.
 
 📖 Full step-by-step guide:
 <https://www.paymenthood.com/integrations/virtuemart/>
 
 ## Connecting the shop
 
-A Paymenthood **project** is one live app and one sandbox app. A shop is connected to exactly
-one project: the one you choose on the Paymenthood console.
+A PaymentHood **project** is one live app and one sandbox app. A shop is connected to exactly
+one project: the one you choose on the PaymentHood console.
 
-1. In **System → Plugins → Paymenthood**, click **Connect to Paymenthood**.
-2. On the Paymenthood console, sign in, check that the shop's address is yours, choose one of
+1. In **System → Plugins → VM Payment - PaymentHood**, click **Connect to PaymentHood**.
+2. On the PaymentHood console, sign in, check that the shop's address is yours, choose one of
    your projects (or create your first one) and confirm.
 3. The browser returns to the plugin settings, which now show **Connected to project** and the
    project's name, with the project ID, the live app ID and the sandbox app ID, and a card for
    each app with its state, as the app's own key finds it: inactive while the project is unpaid
-   or closed, key refused, state unavailable while Paymenthood cannot be reached, else ready once
+   or closed, key refused, state unavailable while PaymentHood cannot be reached, else ready once
    the app has a gateway or incomplete while it has none. The card opens the app's gateways (or
    its billing) on the console.
 
@@ -66,30 +66,30 @@ is an `https://` address, no payment starts and no shop is subscribed, and the l
 answer that names one app ID for both apps is refused. Then each shop is subscribed to its
 payment events, with the shop's own key:
 `PUT …/api/apps/{appId}/shops/{shopId}/event-subscription` with the [events address](#events) and
-a new `Bearer` token for that app. A subscription Paymenthood refuses is told as an error, with no
+a new `Bearer` token for that app. A subscription PaymentHood refuses is told as an error, with no
 success message beside it, and is a step to redo: until a connect sets it, the checkout does not
-offer Paymenthood with that app, and the settings say so for it.
+offer PaymentHood with that app, and the settings say so for it.
 
 Once connected, the settings also offer:
 
 - **Connect to another project** — runs the same steps again and replaces the connection.
   Choose the same project to get fresh keys for it. Once the new connection is stored, and
   before its shops are subscribed, the keys of the connection it replaced (as read just before
-  the store) are retired at Paymenthood as **Disconnect** retires them (below), except that a
+  the store) are retired at PaymentHood as **Disconnect** retires them (below), except that a
   shop the new connection subscribes again keeps its subscription, and a key the new connection
   holds is never retired. A connect that fails before then, its store included, leaves the old
-  connection as it was, working, and retires nothing; one Paymenthood did not confirm the old
+  connection as it was, working, and retires nothing; one PaymentHood did not confirm the old
   keys' retirement for goes on all the same, and tells you, beside its own result, as Disconnect
   does.
 - **Disconnect** — reads the connection once, then, for each key of version 2 it holds (in
   whichever slot), ends its shop's event subscription, with that key (an address of none), and
-  then retires the key at Paymenthood
+  then retires the key at PaymentHood
   (`DELETE https://console-api.paymenthood.com/api/shop-keys/current`, the key itself as the
   `Bearer` token), so the keys the shop forgets are no longer valid there. These calls go through
   Joomla's curl or stream transport alone, following no redirect, and wait 10 seconds at most
   each. Then it removes the stored project, app IDs, keys, shop IDs and the events' secrets,
-  whatever Paymenthood answered: one it cannot reach does not stop it. The shop takes no
-  Paymenthood payments until it is connected again. Where Paymenthood did not confirm a key's
+  whatever PaymentHood answered: one it cannot reach does not stop it. The shop takes no
+  PaymentHood payments until it is connected again. Where PaymentHood did not confirm a key's
   retirement (it could not be reached, or did not answer `204`), or a shop's events' end (no
   `200`, or the app or shop ID not known), the disconnect tells you so, for each, with a link to
   the shop's page on the console (the console's apps where the IDs are not known): revoke the key
@@ -110,28 +110,28 @@ Good to know:
   as they are.
 - Tokens of the merchant API version 1, which this version does not use, are no connection:
   one a version before 2.2.0 stored, or the one a version up to 2.0.13 left among the plugin's
-  settings. Until the shop is connected again it takes no Paymenthood payment and its checkout
-  does not offer Paymenthood; the settings show **Reconnect to Paymenthood** where the connection
+  settings. Until the shop is connected again it takes no PaymentHood payment and its checkout
+  does not offer PaymentHood; the settings show **Reconnect to PaymentHood** where the connection
   is shown. Press it and choose the project: a connect, and a disconnect, remove the old values.
 
 ## Configuration
 
-- **Global** (*System → Plugins → Paymenthood*) — the project connection, sandbox/live toggle, supported-providers grid, and the log-file path.
+- **Global** (*System → Plugins → VM Payment - PaymentHood*) — the project connection, sandbox/live toggle, supported-providers grid, and the log-file path.
 - **Per method** (*VirtueMart → Shop → Payment Methods*) — accepted currency and the VirtueMart order states mapped to success / pending / failed / refunded / cancelled.
   Pending and Success mapped to the same status is not supported: the plugin tells an order
   still waiting for its payment from a paid one by its status.
 
-## Paymenthood's API
+## PaymentHood's API
 
-The plugin calls Paymenthood's [merchant API version 2](https://www.paymenthood.com/developer/v2/)
+The plugin calls PaymentHood's [merchant API version 2](https://www.paymenthood.com/developer/v2/)
 at `https://merchant-api.paymenthood.com/v2/apps/{appId}`, with the key of the active app's
 shop (`Authorization: Bearer ph_live_…` or `ph_sandbox_…`); an order's payment is read with the
 key of the app it is of. Every call waits 10 seconds at most to connect and 30 seconds in all.
 Every call that carries a key (or the connect's code), to either API, goes through Joomla's curl or
-stream transport alone and follows no redirect, so the key reaches Paymenthood's own address alone:
+stream transport alone and follows no redirect, so the key reaches PaymentHood's own address alone:
 a `3xx` is the call's answer, a failure as any other. Joomla's socket transport, which follows any
 redirect with the request's headers, is never used for one; where neither curl nor stream is there,
-no such call is made, and the plugin behaves as when Paymenthood can't be reached. A
+no such call is made, and the plugin behaves as when PaymentHood can't be reached. A
 refusal is a problem (RFC 9457), logged by its status, code, detail and trace id; a key, a
 token, a signing secret, a buyer's proof or a checkout link that comes back in it, or in a
 transport error, is cut out first.
@@ -149,7 +149,7 @@ transport error, is cut out first.
   the buyer's return address. An order whose ID has more than nine digits gets no payment: its
   events could not name it. Once the payment's reference, status and amount are the order's, it is
   bound to the order under a short lock of the order's row: a row of the plugin's table with its
-  ID, its app and what the order is owed, on an order of a Paymenthood payment method that still
+  ID, its app and what the order is owed, on an order of a PaymentHood payment method that still
   waits for its payment and is bound to no payment yet; in the same lock the order is marked
   pending where its payment is still open. An order bound to another payment keeps it, and none is
   gone on with for it; one bound to a payment of the other app (the mode switched since) or of an
@@ -162,7 +162,7 @@ transport error, is cut out first.
   the payment found is of another total or reference. A payment captured already, or authorized
   and being captured, sends the buyer to the return page. A currency no gateway of the app takes
   tells the buyer "This store can't take payments in this currency right now."; an outcome that is
-  not known (no answer, a fault of Paymenthood's, a `200` or `201` with no payment of the order's
+  not known (no answer, a fault of PaymentHood's, a `200` or `201` with no payment of the order's
   reference, status and amount in it, a status this version does not know, a session not made)
   tells them "The payment page couldn't be opened. Please try again.", never that it failed.
 - **Read** — the order's bound payment by its ID, `GET /v2/apps/{appId}/payments/{paymentId}`
@@ -186,7 +186,7 @@ A payment's state sets its order's status, as the order's own payment method map
 | `captured` and `readyForFulfillment` | success (Confirmed), for an order still waiting for its payment, where the `capturedAmount` covers what the order is owed now in its currency; with none, or one short or in another currency, nothing; and once: an order the plugin confirmed for the payment is never confirmed again, one set back to pending by hand too |
 | `captured` and refunded in full (the `refundedAmount` weighed against the `capturedAmount`, both in the order's currency) | refunded, for an order paid (one set back to pending or cancelled by hand since too); cancelled, for an order never paid that still waits for its payment (the payment did not go through: never the success or refunded status, nor their mails); its comment names what was captured and refunded. Any other order stays as it is, the refund noted once |
 | `captured` with a lost `dispute` | failed, for an order paid (one set back to pending by hand too); cancelled, for one never paid that still waits for its payment; its comment names what was captured and the dispute's reason. An order refunded, failed or cancelled already (a paid one cancelled by hand too), or another never paid, stays as it is, the lost dispute noted once |
-| `captured` with an open `dispute`, or a part refunded | a note in the order's history naming what was captured, the amount refunded, and the dispute's reason where Paymenthood gives one, once for each dispute (and its reason) and for each amount refunded (a part refunded or a review hold beside an open dispute too); the status as it is, so an order still waiting for its payment stays pending for you to settle |
+| `captured` with an open `dispute`, or a part refunded | a note in the order's history naming what was captured, the amount refunded, and the dispute's reason where PaymentHood gives one, once for each dispute (and its reason) and for each amount refunded (a part refunded or a review hold beside an open dispute too); the status as it is, so an order still waiting for its payment stays pending for you to settle |
 | `captured` and held for review, with a refund on its way or an outcome a person checks, or refunded in another currency than the order's | a note in the order's history naming what was captured and why the payment is held, once while it is held for that reason with that capture (a dispute beside it does not end the hold; an authorized payment held for review that is captured is noted again); the status as it is |
 | `failed`, `expired` | failed, for an order still waiting for its payment |
 | `canceled` | cancelled, for an order still waiting for its payment |
@@ -234,11 +234,11 @@ secret, and that it was made at most 5 minutes from the shop's clock. Only then 
 event: an `id`, a `specversion` of `1.0`, a `type` and a `source`, which must name that app; a
 payment's event must name its payment before anything is skipped. The live app's events act
 whatever the mode; the sandbox app's only while the store is in sandbox mode, so a test payment
-never confirms an order of a live store. It reads the payment back from Paymenthood with that
+never confirms an order of a live store. It reads the payment back from PaymentHood with that
 app's key, takes the order its reference names, and applies the payment when it is the one bound
-to the order, all of it with the connection the event was authenticated with. Paymenthood sends
+to the order, all of it with the connection the event was authenticated with. PaymentHood sends
 any answer but `2xx` again (a live shop's event for 10 days, after which it shows as failed in
-Paymenthood's console, whose **Send all now** sends all of the shop's failed events again, and its
+PaymentHood's console, whose **Send all now** sends all of the shop's failed events again, and its
 waiting ones at once), so it answers:
 
 - `200` when the event was processed, and when the store will never act on it, logged as
@@ -254,16 +254,16 @@ waiting ones at once), so it answers:
   applied one (`502`); a connection, an order, its history or a payment row that could not be read
   or written (`500`).
 
-Paymenthood sends events to an `https://` address alone. Where the connect could not subscribe an
+PaymentHood sends events to an `https://` address alone. Where the connect could not subscribe an
 app's shop (for example on localhost, or on an `http://` address), the checkout does not offer
-Paymenthood with that app until a connect does: a payment whose events never reach the store
+PaymentHood with that app until a connect does: a payment whose events never reach the store
 would change its order only if the buyer came back.
 
 - VirtueMart passes every payment plugin's notifications to every payment plugin. One that does
   not carry the events mark, such as an IPN of VirtueMart's PayPal, is left alone: no answer, no
   status code, no log line.
 - No event is taken unsigned.
-- A signing secret rotated at the Paymenthood console fails every event until the shop is
+- A signing secret rotated at the PaymentHood console fails every event until the shop is
   connected again (**Connect to another project**, then the same project).
 - Keep the server's clock right: an event signed more than 5 minutes off is refused.
 
@@ -288,7 +288,7 @@ subscribed to its events, and shown only where its link is an absolute `https://
 the payment cannot be read or no session is made, the card asks the buyer to try again. The cart
 is emptied once, on the order's first return as paid (the payment's row records it), never on a
 later visit, nor for a payment still open or one that could not be read. A site whose secret is
-empty starts no Paymenthood payment, as no return address could be proven.
+empty starts no PaymentHood payment, as no return address could be proven.
 
 ## Log
 
@@ -330,16 +330,16 @@ Joomla learns of the release from the update server the manifest names, <https:/
 
 ### 2.2.2 (2026-12-06)
 
-- Disconnect retires the store's keys at Paymenthood: after ending each shop's event subscription,
+- Disconnect retires the store's keys at PaymentHood: after ending each shop's event subscription,
   it sends that shop's key to `DELETE /api/shop-keys/current` of the console API, so a key the store
   forgets is no longer valid there, where 2.2.1 left it valid until the next connect. Where
-  Paymenthood can't be reached, or does not confirm a key retired or a shop's events stopped, the
+  PaymentHood can't be reached, or does not confirm a key retired or a shop's events stopped, the
   store is disconnected all the same, and the admin is told, for each, to revoke the key there if
-  it is still active, or to stop the events, with a link to its shop's page in the Paymenthood
+  it is still active, or to stop the events, with a link to its shop's page in the PaymentHood
   console. Every key of version 2 the store holds is retired, in whichever slot, named by its own
   mode. These calls follow no redirect (Joomla's curl or stream transport alone, never its socket
   transport, which follows any) and wait 10 seconds at most; their log lines say the status and the
-  plugin's own reason, nothing of Paymenthood's answer. The connection is read once, and a newer
+  plugin's own reason, nothing of PaymentHood's answer. The connection is read once, and a newer
   one stored while the store was being disconnected is kept, the admin told so.
 - A connect that replaces a connection (**Connect to another project**, or a reconnect to the same
   project) retires the old connection's keys the same way, once the new connection is stored and
@@ -350,11 +350,11 @@ Joomla learns of the release from the update server the manifest names, <https:/
   checkout session, its reads, the app and its gateways), and the connect's own calls, goes through
   Joomla's curl or stream transport alone and follows no redirect, so a redirect never takes a key
   to another address; a `3xx` is handled as the call's failure. Where neither transport is there,
-  no such call is made, as when Paymenthood can't be reached.
+  no such call is made, as when PaymentHood can't be reached.
 
 ### 2.2.1 (2026-12-03)
 
-- An order whose payment Paymenthood already shows as captured and then refunded, disputed or held
+- An order whose payment PaymentHood already shows as captured and then refunded, disputed or held
   (as the first news of a payment can) is never confirmed. Refunded in full, or its dispute lost,
   before the order was paid, it is cancelled, where 2.2.0 set it to refunded or failed and told
   the buyer so; the comment names what was captured and refunded, or the dispute and its reason.
@@ -370,7 +370,7 @@ Joomla learns of the release from the update server the manifest names, <https:/
   review hold (of an authorized payment too), a refund on its way or an outcome not known yet
   leaves an order still waiting for its payment pending for you to settle, with a note in its
   history once. Each note names what the payment captured (or authorized), and the dispute's
-  reason where Paymenthood gives one; it is noted again where that changes (a held payment
+  reason where PaymentHood gives one; it is noted again where that changes (a held payment
   captured, a dispute given its reason), a dispute opening beside a hold does not note the hold
   again once it ends, and an order noted by 2.2.0 gets no second note for the same dispute or
   amount.
@@ -379,23 +379,23 @@ Joomla learns of the release from the update server the manifest names, <https:/
 
 - The connect names the store's currency, so a new project's sandbox app gets a Test gateway in it and takes a sandbox payment at once. The setup cards say "No gateway takes EUR" where none takes the shop's currency.
 - The checkout option names a gateway with no icon (the sandbox's Test provider), and the localhost warning says the checkout does not offer PaymentHood there, with a link to set up a tunnel.
-- The plugin calls Paymenthood's merchant API version 2 alone: a payment and its checkout session
+- The plugin calls PaymentHood's merchant API version 2 alone: a payment and its checkout session
   in place of the hosted page, the app's state from `GET /v2/apps/{appId}`. Every call waits 10
   seconds at most to connect and 30 seconds in all.
 - The connect asks for keys of version 2 (`apiVersion=2`), keeps each app's shop ID and the site's
   address as the administrator's request that started it had it (Joomla's Live Site is used only
   where it is an `https://` address), and subscribes each shop to its payment events at the shop's
   events address, in place of each payment's webhook address. A subscription refused is told as an
-  error, and the checkout does not offer Paymenthood with that app until a connect sets it. A
+  error, and the checkout does not offer PaymentHood with that app until a connect sets it. A
   disconnect ends both subscriptions first.
 - One payment per order: bound to the order under the order row's lock once its reference, status
   and amount are the order's, it is the one payment whose events and returns change the order; an
   order bound to one takes no other.
 - Events are CloudEvents, checked by their app's token and Standard Webhooks signature (no event
-  is taken unsigned), each read back from Paymenthood with the key of the app it names; the
+  is taken unsigned), each read back from PaymentHood with the key of the app it names; the
   sandbox app's act only in sandbox mode. One the store will never act on is answered `200`,
   skipped; a malformed or unauthenticated one `400`/`401`; one that may be taken later `5xx`, so
-  Paymenthood sends it again.
+  PaymentHood sends it again.
 - A payment's state sets its order's status as the table above has it, read with a short timeout
   and applied under a short lock of the order's row, forward only: a read older than the revision
   the order applied is never applied, nor one of no revision once one was; a capture confirms only
@@ -405,16 +405,16 @@ Joomla learns of the release from the update server the manifest names, <https:/
   a status this version does not know changes nothing.
 - An install or an update adds the plugin table's new columns itself (`script.php`): VirtueMart
   adds them only when a payment method is saved. Until the table has them, the checkout does not
-  offer Paymenthood, and the settings say why.
+  offer PaymentHood, and the settings say why.
 - The return page empties the cart once, on the order's first return as paid; its Sandbox badge
   is the payment's app's; a checkout link is used only where it is an `https://` address.
 - The buyer pays the order's total in the method's payment currency, as the plugin's table
-  records it; the checkout offers Paymenthood only where a gateway takes that currency.
+  records it; the checkout offers PaymentHood only where a gateway takes that currency.
 - The buyer is told when the store takes no payment in the order's currency, and asked to try
   again when the payment page could not be opened; the cart is emptied once the order is paid.
 - Tokens of version 1 anywhere (a connection of an earlier version, or one left among the
-  settings of a version up to 2.0.13) show **Reconnect to Paymenthood**, and take no payment.
-- The cancel page goes: Paymenthood never sent a buyer there. The console's links open its
+  settings of a version up to 2.0.13) show **Reconnect to PaymentHood**, and take no payment.
+- The cancel page goes: PaymentHood never sent a buyer there. The console's links open its
   current pages: an app's gateways, its billing, and the order's payment by its ID. The payment
   method's unused sandbox setting goes.
 
