@@ -4,7 +4,8 @@
  *
  * Every call the plugin makes to PaymentHood: its merchant API version 2 (https://www.paymenthood.com/developer/v2/), with
  * the key of one app's shop ("ph_live_..." or "ph_sandbox_..."), and on the console API the connect, the shop's event
- * subscription and the two anonymous reads that the settings and the checkout list show.
+ * subscription, the retirement of the shop's key at a disconnect and the two anonymous reads that the settings and the
+ * checkout list show.
  *
  * Every call has a connect timeout and a total timeout. A refusal is logged by its problem (RFC 9457: its status, code,
  * detail and trace id), never with the key, a token, a code or an answer that could hold one.
@@ -23,7 +24,7 @@ class ApiClient
     /** PaymentHood's console, where an admin connects the shop and manages its gateways */
     const CONSOLE_URL = 'https://console.paymenthood.com';
 
-    /** The console API: the connect, a shop's event subscription, the providers and the checkout methods */
+    /** The console API: the connect, a shop's event subscription and its key's retirement, the providers and the checkout methods */
     const CONSOLE_API_URL = 'https://console-api.paymenthood.com/api';
 
     /** The merchant API's origin: version 2's paths start at /v2/apps/{appId} */
@@ -42,6 +43,14 @@ class ApiClient
     /** The same for a read of a payment that an event or a buyer's return applies: short, as the order waits on it */
     const READ_CONNECT_TIMEOUT = 5;
     const READ_TIMEOUT         = 10;
+
+    /**
+     * The same for a call of a disconnect, or of a connect's retiring of the keys it replaces (a shop's events' end, a key's
+     * retirement): short, as they run one after another while the admin waits, and a host that ends the request sooner
+     * would leave the shop's connection stored with keys retired already.
+     */
+    const RETIRE_CONNECT_TIMEOUT = 5;
+    const RETIRE_TIMEOUT         = 10;
 
     /** @var string The app the calls are for, '' for the console calls that name none */
     private $appId;
@@ -63,6 +72,16 @@ class ApiClient
     public static function isKey(string $token): bool
     {
         return strlen($token) > strlen(self::KEY_PREFIX) && strncmp($token, self::KEY_PREFIX, strlen(self::KEY_PREFIX)) === 0;
+    }
+
+    /**
+     * The mode a key of version 2 is of, by its own prefix ('live' for "ph_live_...", 'sandbox' for "ph_sandbox_..."),
+     * whatever slot of the connection it sits in; '' for anything else, which is sent nowhere: a token of version 1, a key of
+     * no known mode, or one not of a key's form (visible ASCII alone, as it goes into a header).
+     */
+    public static function keyMode(string $token): string
+    {
+        return strlen($token) <= 8192 && preg_match('/\Aph_(live|sandbox)_[\x21-\x7E]+\z/', $token, $match) === 1 ? $match[1] : '';
     }
 
     // ── The console API ──────────────────────────────────────────────────────
@@ -93,23 +112,51 @@ class ApiClient
 
     /**
      * Subscribe the app's shop to its payment events: PaymentHood posts each change of the shop's payments to $url, with
-     * "Authorization: Bearer $token". The address and its token are set together, in place of any set before; no address
-     * ends the events.
+     * "Authorization: Bearer $token". The address and its token are set together, in place of any set before.
      *
      * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
      */
-    public function setEventSubscription(string $shopId, ?string $url, string $token): array
+    public function setEventSubscription(string $shopId, string $url, string $token): array
     {
         return $this->send(
             'PUT',
-            self::CONSOLE_API_URL . '/apps/' . rawurlencode($this->appId) . '/shops/' . rawurlencode($shopId) . '/event-subscription',
-            $url === null
-                ? ['url' => null]
-                : ['url' => $url, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $token],
+            $this->eventSubscriptionUrl($shopId),
+            ['url' => $url, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $token],
             $this->key,
             [$token],
             'setEventSubscription'
         );
+    }
+
+    /**
+     * End the app's shop's payment events (an address of none), for a shop the shop forgets: with the short timeouts, and
+     * nothing logged here, as the caller logs its own line (no answer's words in it).
+     *
+     * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
+     */
+    public function endEventSubscription(string $shopId): array
+    {
+        return $this->send('PUT', $this->eventSubscriptionUrl($shopId), ['url' => null], $this->key, [], 'endEventSubscription', false,
+            self::RETIRE_CONNECT_TIMEOUT, self::RETIRE_TIMEOUT, false);
+    }
+
+    /**
+     * Retire the key this client holds, at PaymentHood: the key that calls retires itself. 204 when it is retired now or was
+     * already (asked again, it is 204 again); 401 when PaymentHood takes no such key from this server; anything else, or no
+     * answer, tells nothing, and only 204 is retired. With the short timeouts, and nothing logged here, as the caller logs
+     * its own line.
+     *
+     * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
+     */
+    public function retireKey(): array
+    {
+        return $this->send('DELETE', self::CONSOLE_API_URL . '/shop-keys/current', null, $this->key, [], 'retireKey', false,
+            self::RETIRE_CONNECT_TIMEOUT, self::RETIRE_TIMEOUT, false);
+    }
+
+    private function eventSubscriptionUrl(string $shopId): string
+    {
+        return self::CONSOLE_API_URL . '/apps/' . rawurlencode($this->appId) . '/shops/' . rawurlencode($shopId) . '/event-subscription';
     }
 
     /**
@@ -281,14 +328,21 @@ class ApiClient
     }
 
     /**
-     * @param array|\stdClass|null $body    Sent as JSON; null sends none
-     * @param string               $bearer  The Authorization header's token, '' for none
-     * @param string[]             $secrets Values no log line shows, beside the key
-     * @param bool                 $explain Whether a refusal's problem goes into the log (false: its status alone)
+     * Every call the plugin makes goes through here. One that carries a credential in its Authorization header (an app's
+     * key, or the connect's code) goes through Joomla's curl or stream transport alone, told to follow no redirect, so the
+     * credential reaches PaymentHood's own address alone: a 3xx is the call's answer, a failure as any other. Joomla's
+     * socket transport follows any redirect with the request's headers, whatever it is told, so such a call is never made
+     * with it: where neither of the others is there, the call is not made, and answers as PaymentHood not reached (0).
+     *
+     * @param array|\stdClass|null $body        Sent as JSON; null sends none
+     * @param string               $bearer      The Authorization header's token, '' for none
+     * @param string[]             $secrets     Values no log line shows, beside the key
+     * @param bool                 $explain     Whether a refusal's problem goes into the log (false: its status alone)
+     * @param bool                 $logFailures Whether a failure is logged here (false: the caller logs its own line)
      * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
      */
     private function send(string $method, string $url, $body, string $bearer, array $secrets, string $what, bool $explain = true,
-        int $connectTimeout = self::CONNECT_TIMEOUT, int $timeout = self::TIMEOUT): array
+        int $connectTimeout = self::CONNECT_TIMEOUT, int $timeout = self::TIMEOUT, bool $logFailures = true): array
     {
         $headers = ['Accept' => 'application/json'];
 
@@ -304,7 +358,8 @@ class ApiClient
         }
 
         try {
-            $http = HttpFactory::getHttp(self::httpOptions($connectTimeout, $timeout));
+            $credential = $bearer !== '';
+            $http       = HttpFactory::getHttp(self::httpOptions($connectTimeout, $timeout, !$credential), $credential ? ['curl', 'stream'] : null);
 
             switch ($method) {
                 case 'GET':
@@ -316,6 +371,9 @@ class ApiClient
                 case 'PUT':
                     $response = $http->put($url, $data, $headers, $timeout);
                     break;
+                case 'DELETE':
+                    $response = $http->delete($url, $headers, $timeout, $data);
+                    break;
                 default:
                     throw new \InvalidArgumentException('No such method: ' . $method);
             }
@@ -324,14 +382,16 @@ class ApiClient
             $text   = (string) $response->body;
         } catch (\Throwable $e) {
             // A transport error names the host or the timeout; should one ever quote the request, its secrets go first.
-            $this->log($what . ': PaymentHood did not answer - ' . get_class($e) . ': ' . $e->getMessage(), 'error', $secrets);
+            if ($logFailures) {
+                $this->log($what . ': PaymentHood did not answer - ' . get_class($e) . ': ' . $e->getMessage(), 'error', $secrets);
+            }
 
             return ['status' => 0, 'json' => null];
         }
 
         $reply = ['status' => $status, 'json' => $text !== '' ? json_decode($text, true) : null];
 
-        if ($status < 200 || $status > 299) {
+        if ($logFailures && ($status < 200 || $status > 299)) {
             $this->log(
                 $what . ': refused - ' . ($explain ? self::describe($reply) : 'HTTP ' . $status),
                 $status >= 500 ? 'error' : 'warning',
@@ -344,13 +404,20 @@ class ApiClient
 
     /**
      * Joomla's curl transport takes a call's one timeout as its connect timeout and its total timeout alike: the connect
-     * gets its own here. (Without curl, Joomla's other transports take the total alone.)
+     * gets its own here. (Without curl, Joomla's other transports take the total alone.) Its curl and stream transports
+     * follow a redirect unless follow_location is false.
      */
-    private static function httpOptions(int $connectTimeout, int $timeout): array
+    private static function httpOptions(int $connectTimeout, int $timeout, bool $followRedirects = true): array
     {
-        return defined('CURLOPT_CONNECTTIMEOUT') && defined('CURLOPT_TIMEOUT')
+        $options = defined('CURLOPT_CONNECTTIMEOUT') && defined('CURLOPT_TIMEOUT')
             ? ['transport.curl' => [CURLOPT_CONNECTTIMEOUT => $connectTimeout, CURLOPT_TIMEOUT => $timeout]]
             : [];
+
+        if (!$followRedirects) {
+            $options['follow_location'] = false;
+        }
+
+        return $options;
     }
 
     /**

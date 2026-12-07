@@ -13,9 +13,13 @@
  *   complete()   The console sent the browser back with a project id and a one-minute code. The
  *                pending connect is checked and used up, the code and the secret are traded for a key
  *                of each of the project's two apps' shops, and the answer is stored whole or not at
- *                all. Then each shop is subscribed to its payment events, at the shop's events address:
+ *                all. Once it is stored, the connection it replaced has its keys retired at
+ *                PaymentHood, as a disconnect does. Then each shop is subscribed to its payment
+ *                events, at the shop's events address:
  *                an app whose subscription failed takes no payment until a connect sets it.
- *   disconnect() An admin pressed Disconnect. The stored connection is removed.
+ *   disconnect() An admin pressed Disconnect. Each shop's event subscription is ended and its key retired at
+ *                PaymentHood, then the stored connection is removed, whatever PaymentHood answered, where it is
+ *                still the one read at the start (a newer one is kept).
  *
  * PaymentHood gives keys only to the party that shows the secret behind the challenge a code was
  * made for, so a code that was not made for this shop's own pending connect connects nothing.
@@ -156,6 +160,10 @@ class ConnectService
             return self::result('error', $refusal);
         }
 
+        // A key of the connection this one replaces that PaymentHood did not retire: told beside the connect's result, whatever
+        // it is.
+        $oldWarnings = [];
+
         try {
             $userId = (int) Factory::getApplication()->getIdentity()->id;
 
@@ -233,9 +241,12 @@ class ConnectService
             $connection['live_events']    = '';
             $connection['sandbox_events'] = '';
 
-            // All together and only now, in place of whatever was connected before.
-            $previous = ConnectionStore::load();
+            // What this connect replaces, read just before the new connection is stored, with no call between: its keys
+            // are retired below, with what was read here.
+            $stored   = ConnectionStore::read();
+            $previous = $stored['connection'];
 
+            // All together and only now, in place of whatever was connected before.
             if (!ConnectionStore::save($connection)) {
                 PaymentHelper::log('Connection not saved | projectId=' . $connection['project_id'], 'error', 'connect.save');
                 return self::result('error', 'The connection could not be saved. Press Connect to try again.');
@@ -253,6 +264,11 @@ class ConnectService
                 'info',
                 'connect.done'
             );
+
+            // The connection this one replaced (another project's, or this project's own at a reconnect) has its keys
+            // retired as a disconnect retires them, so none the shop forgot stays valid at PaymentHood. Only once the new
+            // one is stored: a connect that fails before then leaves the old connection working, with its keys.
+            $oldWarnings = self::retireConnection($stored['credentials'], $connection, 'connect.replace');
 
             // Subscribe each app's shop to its payment events, with the shop's own key: the events address and the
             // Bearer token its events carry. The connection is stored by now. A subscription that failed is a step the
@@ -307,12 +323,15 @@ class ConnectService
                 // The connection stays as first stored, both steps failed: no app takes a payment until a connect.
                 PaymentHelper::log('Events subscribed, but not recorded with the connection | projectId=' . $connection['project_id'], 'error', 'connect.events');
 
-                return self::result('error', htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_NOT_SAVED_WHOLE'), ENT_QUOTES, 'UTF-8'));
+                return self::withWarnings(
+                    self::result('error', htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_NOT_SAVED_WHOLE'), ENT_QUOTES, 'UTF-8')),
+                    $oldWarnings
+                );
             }
 
             // A subscription that failed is told as the error it is, and no success beside it.
             if ($errors !== []) {
-                return ['redirect' => '', 'messages' => $errors];
+                return self::withWarnings(['redirect' => '', 'messages' => $errors], $oldWarnings);
             }
 
             // The admin is told what the connect did to a connection that was there before.
@@ -325,20 +344,21 @@ class ConnectService
                     . htmlspecialchars(self::projectLabel($previous), ENT_QUOTES, 'UTF-8') . '".';
             }
 
-            return self::result('message', $text);
+            return self::withWarnings(self::result('message', $text), $oldWarnings);
         } catch (\Throwable $e) {
             $this->clearPending();
             self::logFailure('connect.error', 'Connect failed unexpectedly', $e);
-            return self::result('error', 'Connecting failed unexpectedly. See the PaymentHood log for details.');
+            return self::withWarnings(self::result('error', 'Connecting failed unexpectedly. See the PaymentHood log for details.'), $oldWarnings);
         }
     }
 
     /**
-     * Disconnect the shop: remove the stored project, both app ids, both keys, both shop ids and all
-     * the events' secrets. Call it only for an admin's own request: a POST with Joomla's form token,
+     * Disconnect the shop: retire both apps' keys at PaymentHood, then remove the stored project, both app ids, both keys,
+     * both shop ids and all the events' secrets. Call it only for an admin's own request: a POST with Joomla's form token,
      * checked here.
      *
-     * @return array As start(), with 'redirect' always ''
+     * @return array As start(), with 'redirect' always ''; after the disconnect's own message, a warning for each app whose
+     *               key PaymentHood did not retire
      */
     public function disconnect(): array
     {
@@ -349,36 +369,31 @@ class ConnectService
         }
 
         try {
-            $userId  = (int) Factory::getApplication()->getIdentity()->id;
-            $current = ConnectionStore::load();
+            $userId = (int) Factory::getApplication()->getIdentity()->id;
 
-            // End both shops' event subscriptions while their keys are still here, so PaymentHood stops posting events
-            // the shop no longer takes. Best effort: a disconnect never fails on it.
-            foreach (['sandbox', 'live'] as $mode) {
-                $key    = (string) ($current[$mode . '_token'] ?? '');
-                $shopId = (string) ($current[$mode . '_shop_id'] ?? '');
-
-                if (!ApiClient::isKey($key) || $shopId === '') {
-                    continue;
-                }
-
-                try {
-                    $reply = (new ApiClient($current[$mode . '_app_id'], $key, [PaymentHelper::class, 'log']))->setEventSubscription($shopId, null, '');
-                    $ok    = $reply['status'] === 200;
-                } catch (\Throwable $e) {
-                    self::logFailure('connect.disconnect', 'Ending the event subscription failed unexpectedly', $e);
-                    $ok = false;
-                }
-
-                PaymentHelper::log('Events ended | env=' . $mode . ' ok=' . ($ok ? 1 : 0), $ok ? 'info' : 'warning', 'connect.disconnect');
-            }
+            // One read, before any call: every call is made with what it holds, and the connection is removed only where
+            // it is still that one. PaymentHood unreachable never keeps the shop connected, and the admin is told of each
+            // key or shop's events it did not confirm.
+            $stored   = ConnectionStore::read();
+            $current  = $stored['connection'];
+            $warnings = self::retireConnection($stored['credentials'], [], 'connect.disconnect');
 
             // A connect that is still waiting for the console must not bring a connection back.
             $this->clearPending();
 
-            if (!ConnectionStore::clear()) {
+            $cleared = ConnectionStore::clearIfStill($stored['credentials']);
+
+            if ($cleared === ConnectionStore::REPLACED) {
+                PaymentHelper::log('Disconnect left a newer connection as it is | user=' . $userId, 'warning', 'connect.disconnect');
+                return self::withWarnings(
+                    self::result('warning', htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_CONNECTED_AGAIN'), ENT_QUOTES, 'UTF-8')),
+                    $warnings
+                );
+            }
+
+            if ($cleared !== ConnectionStore::CLEARED) {
                 PaymentHelper::log('Disconnect failed: the connection could not be removed | user=' . $userId, 'error', 'connect.disconnect');
-                return self::result('error', 'The connection could not be removed. Please try again.');
+                return self::withWarnings(self::result('error', 'The connection could not be removed. Please try again.'), $warnings);
             }
 
             PaymentHelper::log(
@@ -387,7 +402,10 @@ class ConnectService
                 'connect.disconnect'
             );
 
-            return self::result('message', 'Disconnected from PaymentHood. The shop takes no PaymentHood payments until it is connected again.');
+            return self::withWarnings(
+                self::result('message', 'Disconnected from PaymentHood. The shop takes no PaymentHood payments until it is connected again.'),
+                $warnings
+            );
         } catch (\Throwable $e) {
             self::logFailure('connect.disconnect', 'Disconnect failed unexpectedly', $e);
             return self::result('error', 'Disconnecting failed unexpectedly. See the PaymentHood log for details.');
@@ -476,6 +494,174 @@ class ConnectService
     private static function modeName(string $mode): string
     {
         return Text::_($mode === 'sandbox' ? 'PLG_VMPAYMENT_PAYMENTHOOD_SANDBOX' : 'PLG_VMPAYMENT_PAYMENTHOOD_LIVE');
+    }
+
+    // ── Retiring a connection the shop forgets ───────────────────────────────
+
+    /**
+     * For each key of version 2 of a connection the shop is about to forget (the stored one at a disconnect, the one a
+     * connect replaced), whatever slot it sits in: its shop's event subscription is ended, so PaymentHood stops posting
+     * events the shop no longer takes, and then the key is retired, so it does not stay valid at PaymentHood once the shop
+     * no longer has it. Anything else in a slot (a token of version 1, a key of no known mode or form) is sent nowhere.
+     * Every key's mode and form are settled before the first call.
+     *
+     * @param array  $credentials The connection forgotten, as ConnectionStore::read()'s 'credentials', read once
+     * @param array  $next        The connection that replaced it, [] for none. A shop it subscribes is not ended (its new
+     *                            subscription replaces the old one; ending it would drop its events), and a key of it is
+     *                            never retired.
+     * @param string $stage       The log's stage
+     * @return array A warning for each shop's events and each key PaymentHood did not confirm ended or retired
+     */
+    private static function retireConnection(array $credentials, array $next, string $stage): array
+    {
+        $slots = [];
+
+        foreach (['sandbox', 'live'] as $slot) {
+            $key   = (string) ($credentials[$slot]['token'] ?? '');
+            $appId = (string) ($credentials[$slot]['app_id'] ?? '');
+            $mode  = ApiClient::keyMode($key);
+
+            if ($mode === '') {
+                if ($key !== '') {
+                    PaymentHelper::log('Key not sent | slot=' . $slot . ' appId=' . $appId . ' status=none reason=not_a_v2_key', 'info', $stage);
+                }
+
+                continue;
+            }
+
+            $slots[] = ['key' => $key, 'mode' => $mode, 'appId' => $appId, 'shopId' => (string) ($credentials[$slot]['shop_id'] ?? '')];
+        }
+
+        $warnings = [];
+
+        foreach ($slots as $slot) {
+            $api   = new ApiClient($slot['appId'], $slot['key'], [PaymentHelper::class, 'log']);
+            $where = 'env=' . $slot['mode'] . ' appId=' . $slot['appId'];
+
+            if (self::subscribes($next, $slot['appId'], $slot['shopId'])) {
+                PaymentHelper::log('Events kept | ' . $where . ' status=none reason=subscribed_again', 'info', $stage);
+            } elseif (!self::endEvents($api, $slot['appId'], $slot['shopId'], $where, $stage)) {
+                $warnings[] = self::warning('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_EVENTS_NOT_STOPPED', $slot['mode'], $slot['appId'], $slot['shopId']);
+            }
+
+            if ($next !== [] && in_array($slot['key'], [(string) ($next['live_token'] ?? ''), (string) ($next['sandbox_token'] ?? '')], true)) {
+                PaymentHelper::log('Key kept | ' . $where . ' status=none reason=held_by_the_new_connection', 'info', $stage);
+            } elseif (!self::retireKey($api, $where, $stage)) {
+                $warnings[] = self::warning('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_KEY_NOT_RETIRED', $slot['mode'], $slot['appId'], $slot['shopId']);
+            }
+        }
+
+        return $warnings;
+    }
+
+    /** Whether $connection (a connection being stored, [] for none) subscribes the shop of that app and id to its events. */
+    private static function subscribes(array $connection, string $appId, string $shopId): bool
+    {
+        foreach (['live', 'sandbox'] as $mode) {
+            if ($connection !== [] && $appId !== '' && $shopId !== ''
+                && strcasecmp($appId, (string) ($connection[$mode . '_app_id'] ?? '')) === 0
+                && strcasecmp($shopId, (string) ($connection[$mode . '_shop_id'] ?? '')) === 0) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * End a shop's events: whether PaymentHood confirmed it (200). Not asked where the app or the shop is not known. One log
+     * line either way: the status and the plugin's own reason, nothing PaymentHood or the transport said.
+     */
+    private static function endEvents(ApiClient $api, string $appId, string $shopId, string $where, string $stage): bool
+    {
+        if ($appId === '' || $shopId === '') {
+            PaymentHelper::log('Events not ended | ' . $where . ' status=none reason=' . ($appId === '' ? 'no_app_id' : 'no_shop_id'), 'warning', $stage);
+
+            return false;
+        }
+
+        try {
+            $status = $api->endEventSubscription($shopId)['status'];
+        } catch (\Throwable $e) {
+            self::logFailure($stage, 'Ending the event subscription failed unexpectedly', $e);
+            $status = 0;
+        }
+
+        if ($status === 200) {
+            PaymentHelper::log('Events ended | ' . $where . ' status=200 reason=ended', 'info', $stage);
+
+            return true;
+        }
+
+        PaymentHelper::log('Events not ended | ' . $where . ' status=' . $status . ' reason=' . self::failureReason($status), 'warning', $stage);
+
+        return false;
+    }
+
+    /**
+     * Retire a key at PaymentHood: whether it confirmed it (204). One log line either way, with the app's id: the status and
+     * the plugin's own reason, nothing PaymentHood or the transport said.
+     */
+    private static function retireKey(ApiClient $api, string $where, string $stage): bool
+    {
+        try {
+            $status = $api->retireKey()['status'];
+        } catch (\Throwable $e) {
+            self::logFailure($stage, 'Retiring the key failed unexpectedly', $e);
+            $status = 0;
+        }
+
+        if ($status === 204) {
+            PaymentHelper::log('Key retired | ' . $where . ' status=204 reason=retired', 'info', $stage);
+
+            return true;
+        }
+
+        PaymentHelper::log('Key not retired | ' . $where . ' status=' . $status . ' reason=' . self::failureReason($status), 'warning', $stage);
+
+        return false;
+    }
+
+    /** The plugin's own word for a call of the retire routine that was not confirmed, by its status alone. */
+    private static function failureReason(int $status): string
+    {
+        if ($status === 0) {
+            return 'unreachable';
+        }
+
+        return $status === 401 || $status === 403 ? 'refused' : 'unexpected_status';
+    }
+
+    /** A result (result()'s form) with the warnings of keys not retired after its own messages. */
+    private static function withWarnings(array $result, array $warnings): array
+    {
+        $result['messages'] = array_merge($result['messages'], $warnings);
+
+        return $result;
+    }
+
+    /**
+     * The admin's warning of a key, or of a shop's events, PaymentHood did not confirm retired or ended, as HTML (Joomla
+     * shows a message as it is), in the words the five plugins share, named by the key's own mode. It links the shop on the
+     * console, where either is done by hand, or the console's apps where the app or the shop is not known; it says nothing
+     * of PaymentHood's answer.
+     */
+    private static function warning(string $textKey, string $mode, string $appId, string $shopId): array
+    {
+        $page = $appId !== '' && $shopId !== ''
+            ? ApiClient::CONSOLE_URL . '/apps/' . rawurlencode($appId) . '/shops/' . rawurlencode($shopId)
+            : ApiClient::CONSOLE_URL . '/apps';
+        $link = '<a href="' . htmlspecialchars($page, ENT_QUOTES, 'UTF-8') . '" target="_blank" rel="noopener noreferrer">'
+            . htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_SHOP_PAGE'), ENT_QUOTES, 'UTF-8') . '</a>';
+
+        return [
+            'type' => 'warning',
+            'text' => sprintf(
+                htmlspecialchars(Text::_($textKey), ENT_QUOTES, 'UTF-8'),
+                htmlspecialchars(self::modeName($mode), ENT_QUOTES, 'UTF-8'),
+                $link
+            ),
+        ];
     }
 
     // ── Who may run this ─────────────────────────────────────────────────────

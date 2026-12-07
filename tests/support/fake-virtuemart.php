@@ -103,11 +103,20 @@ namespace PaymenthoodChecks {
         /** The priority of each of $allLogs' lines, at its index. */
         public static array $allLevels = [];
 
-        /** Every call the plugin made to Paymenthood: method, url, body, headers, timeout, options. */
+        /** Every call the plugin made to Paymenthood: method, url, body, headers, timeout, options, adapters, transport. */
         public static array $httpCalls = [];
 
-        /** @var callable|null fn(string $method, string $url, ?string $body, array $headers): array{0: int, 1: string} */
+        /**
+         * @var callable|null fn(string $method, string $url, ?string $body, array $headers): array{0: int, 1: string, 2?: array}
+         * The third, where given, is the answer's headers: a 3xx with a Location is followed as Joomla's transport would.
+         */
         public static $http = null;
+
+        /**
+         * Joomla's transports the server has, in the order Joomla tries them where a call names none: the socket transport
+         * first here, so a call that does not restrict its transports gets the one that follows any redirect.
+         */
+        public static array $transports = ['socket', 'curl', 'stream'];
 
         /** Every read of an order or of its number, by what read it. */
         public static array $orderReads = [];
@@ -212,6 +221,7 @@ namespace PaymenthoodChecks {
             ];
             self::$texts      = parse_ini_file(__DIR__ . '/../../language/en-GB/plg_vmpayment_paymenthood.ini', false, INI_SCANNER_RAW) ?: [];
             self::$http       = null;
+            self::$transports = ['socket', 'curl', 'stream'];
 
             self::request();
         }
@@ -929,14 +939,22 @@ namespace PaymenthoodChecks {
         }
     }
 
-    /** Joomla's HTTP client: each call is recorded with its headers, its timeout and the client's options. */
+    /**
+     * Joomla's HTTP client: each call is recorded with its headers, its timeout, the client's options, the transports it
+     * was asked to choose from (null for Joomla's own choice) and the one it got. A 3xx with a Location is followed, with
+     * the same headers, by the socket transport always and by the others unless follow_location is false, as Joomla's are.
+     */
     final class FakeHttp
     {
         private array $options;
+        private ?array $adapters;
+        private string $transport;
 
-        public function __construct(array $options)
+        public function __construct(array $options, ?array $adapters, string $transport)
         {
-            $this->options = $options;
+            $this->options   = $options;
+            $this->adapters  = $adapters;
+            $this->transport = $transport;
         }
 
         public function get($url, $headers = [], $timeout = null)
@@ -959,25 +977,40 @@ namespace PaymenthoodChecks {
             return $this->call('PATCH', $url, $data, $headers, $timeout);
         }
 
+        /** Joomla's order of the arguments: the body, where one is sent, comes last. */
+        public function delete($url, $headers = [], $timeout = null, $data = null)
+        {
+            return $this->call('DELETE', $url, $data, $headers, $timeout);
+        }
+
         private function call(string $method, string $url, $body, $headers, $timeout)
         {
             World::$httpCalls[] = [
-                'method'  => $method,
-                'url'     => $url,
-                'body'    => $body,
-                'headers' => (array) $headers,
-                'timeout' => $timeout,
-                'options' => $this->options,
-                'locked'  => World::inTransaction(),
+                'method'    => $method,
+                'url'       => $url,
+                'body'      => $body,
+                'headers'   => (array) $headers,
+                'timeout'   => $timeout,
+                'options'   => $this->options,
+                'adapters'  => $this->adapters,
+                'transport' => $this->transport,
+                'locked'    => World::inTransaction(),
             ];
 
             if (World::$http === null) {
                 throw new \RuntimeException('There is no network in the checks.');
             }
 
-            [$code, $answer] = (World::$http)($method, $url, $body, (array) $headers);
+            $answer   = (World::$http)($method, $url, $body, (array) $headers);
+            $code     = (int) $answer[0];
+            $location = (string) ($answer[2]['Location'] ?? '');
 
-            return (object) ['code' => $code, 'body' => $answer, 'headers' => []];
+            if ($code >= 300 && $code < 400 && $location !== ''
+                && ($this->transport === 'socket' || ($this->options['follow_location'] ?? true) !== false)) {
+                return $this->call($method, $location, $body, $headers, $timeout);
+            }
+
+            return (object) ['code' => $code, 'body' => $answer[1], 'headers' => (array) ($answer[2] ?? [])];
         }
     }
 
@@ -1134,11 +1167,22 @@ namespace Joomla\CMS\Log {
 
 namespace Joomla\CMS\Http {
 
+    use PaymenthoodChecks\World;
+
     class HttpFactory
     {
+        /** The first of the transports asked for (or of Joomla's order where none are) that the server has, as Joomla's. */
         public static function getHttp($options = [], $adapters = null)
         {
-            return new \PaymenthoodChecks\FakeHttp(is_array($options) ? $options : []);
+            $asked = $adapters === null ? null : (array) $adapters;
+
+            foreach ($asked ?? World::$transports as $adapter) {
+                if (in_array($adapter, World::$transports, true)) {
+                    return new \PaymenthoodChecks\FakeHttp(is_array($options) ? $options : [], $asked, (string) $adapter);
+                }
+            }
+
+            throw new \RuntimeException('No transport driver available.');
         }
     }
 }

@@ -88,6 +88,11 @@ class ConnectionStore
     /** custom_data is a TEXT column (65,535 bytes); a value that could not fit is not written at all. */
     const MAX_LENGTH = 60000;
 
+    /** clearIfStill()'s outcomes */
+    const CLEARED  = 'cleared';
+    const REPLACED = 'replaced';
+    const FAILED   = 'failed';
+
     /**
      * The shop's connection, with every key of KEYS as a string, or [] when none is stored (or it could not be read).
      */
@@ -102,7 +107,7 @@ class ConnectionStore
      *
      * @param bool $strict Whether a failure to read throws (an event answers 500, never "not connected"); else it is
      *                     logged and read as nothing stored
-     * @return array ['connection' => array, 'legacy' => array, 'params' => array]
+     * @return array ['connection' => array, 'legacy' => array, 'params' => array, 'credentials' => credentials()]
      */
     public static function read(bool $strict = false): array
     {
@@ -114,7 +119,7 @@ class ConnectionStore
             }
 
             PaymentHelper::logThrowable('connection.read', $e);
-            return ['connection' => [], 'legacy' => [], 'params' => []];
+            return ['connection' => [], 'legacy' => [], 'params' => [], 'credentials' => self::credentials('')];
         }
 
         $params = json_decode((string) ($row['params'] ?? ''), true);
@@ -124,11 +129,54 @@ class ConnectionStore
         $connection = self::decode($customData);
 
         return [
-            'connection' => $connection,
+            'connection'  => $connection,
             // A stored value that is no whole connection, but still holds a token of version 1, is one to make again too.
-            'legacy'     => self::legacyValues($params) + ($connection === [] ? self::survivingTokens($customData) : []),
-            'params'     => $params,
+            'legacy'      => self::legacyValues($params) + ($connection === [] ? self::survivingTokens($customData) : []),
+            'params'      => $params,
+            'credentials' => self::credentials($customData),
         ];
+    }
+
+    /**
+     * What the stored value holds for each slot, whole connection or not: its token, app id and shop id ('' for one it
+     * lacks). A disconnect, and a connect that replaces a connection, retire every key of version 2 among them, so a key
+     * a damaged value still holds does not stay valid at PaymentHood once the shop forgets it.
+     *
+     * @return array ['live' => ['token' => string, 'app_id' => string, 'shop_id' => string], 'sandbox' => [...]]
+     */
+    private static function credentials(string $json): array
+    {
+        $data        = $json !== '' ? json_decode($json, true) : null;
+        $data        = is_array($data) ? $data : [];
+        $credentials = [];
+
+        foreach (['live', 'sandbox'] as $slot) {
+            foreach (['token', 'app_id', 'shop_id'] as $value) {
+                $credentials[$slot][$value] = is_string($data[$slot . '_' . $value] ?? null) ? $data[$slot . '_' . $value] : '';
+            }
+        }
+
+        return $credentials;
+    }
+
+    /** Whether two credentials() describe the same connection: the same keys and app ids in each slot. */
+    private static function sameCredentials(array $one, array $other): bool
+    {
+        foreach (['live', 'sandbox'] as $slot) {
+            foreach (['token', 'app_id'] as $value) {
+                if (($one[$slot][$value] ?? '') !== ($other[$slot][$value] ?? '')) {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /** Whether credentials() hold no token at all. */
+    private static function noCredentials(array $credentials): bool
+    {
+        return ($credentials['live']['token'] ?? '') === '' && ($credentials['sandbox']['token'] ?? '') === '';
     }
 
     /**
@@ -222,6 +270,53 @@ class ConnectionStore
     public static function clear(): bool
     {
         return self::removeLegacyParams() && self::write('');
+    }
+
+    /**
+     * Remove the stored connection, as clear() does, only where it is still the one $snapshot (credentials(), as read()
+     * gave them at a disconnect's start) describes: read again here, from the database, and written only where it is
+     * still what was read. A connect that stored a newer connection while the disconnect called PaymentHood keeps it.
+     *
+     * @return string CLEARED; REPLACED where a newer connection is stored, left as it is; FAILED where it could not be read
+     *                or written
+     */
+    public static function clearIfStill(array $snapshot): string
+    {
+        try {
+            $row = self::readRow();
+        } catch (\Throwable $e) {
+            PaymentHelper::logThrowable('connection.read', $e);
+            return self::FAILED;
+        }
+
+        if ($row === null) {
+            return self::FAILED;
+        }
+
+        $customData = (string) ($row['custom_data'] ?? '');
+        $current    = self::credentials($customData);
+
+        // Nothing stored (another disconnect cleared it) is no newer connection.
+        if (!self::sameCredentials($current, $snapshot) && !self::noCredentials($current)) {
+            return self::REPLACED;
+        }
+
+        if (self::removeLegacyParams() && self::write('', $customData)) {
+            return self::CLEARED;
+        }
+
+        // The write took nothing where a connect stored a newer connection between the read and the write.
+        try {
+            $after = self::readRow();
+        } catch (\Throwable $e) {
+            return self::FAILED;
+        }
+
+        $credentials = self::credentials((string) ($after['custom_data'] ?? ''));
+
+        return $after !== null && !self::sameCredentials($credentials, $snapshot) && !self::noCredentials($credentials)
+            ? self::REPLACED
+            : self::FAILED;
     }
 
     /**
@@ -374,8 +469,10 @@ class ConnectionStore
 
     /**
      * Write custom_data in one statement and confirm it by reading it back.
+     *
+     * @param string|null $expected Where given, the statement writes only while custom_data is still this value
      */
-    private static function write(string $customData): bool
+    private static function write(string $customData, ?string $expected = null): bool
     {
         try {
             $db    = Factory::getDbo();
@@ -385,6 +482,10 @@ class ConnectionStore
                 ->where($db->quoteName('element') . ' = ' . $db->quote('paymenthood'))
                 ->where($db->quoteName('type')    . ' = ' . $db->quote('plugin'))
                 ->where($db->quoteName('folder')  . ' = ' . $db->quote('vmpayment'));
+
+            if ($expected !== null) {
+                $query->where($db->quoteName('custom_data') . ' = ' . $db->quote($expected));
+            }
 
             $db->setQuery($query);
             $db->execute();

@@ -855,6 +855,58 @@ confirm();
 check('nor a transport error that quotes the key', logged('PaymentHood did not answer') && !logged(World::SANDBOX_KEY));
 
 // ---------------------------------------------------------------------------------------------------------------------
+section('The pay step and the return page: every call with the shop\'s key through curl or stream alone, following no redirect');
+
+/**
+ * Whether every call that carried a key went through Joomla's curl or stream transport alone, told to follow no redirect,
+ * never the socket transport (the stand-in's first, which follows any redirect with the request's headers), and none
+ * reached another address than PaymentHood's.
+ */
+function keptFromRedirects(): bool
+{
+    foreach (World::$httpCalls as $call) {
+        if (strpos((string) parse_url($call['url'], PHP_URL_HOST), 'paymenthood.com') === false) {
+            return false;
+        }
+
+        if (isset($call['headers']['Authorization']) && (!in_array($call['transport'], ['curl', 'stream'], true)
+            || ($call['options']['follow_location'] ?? null) !== false || $call['adapters'] !== ['curl', 'stream'])) {
+            return false;
+        }
+    }
+
+    return World::$httpCalls !== [];
+}
+
+shop();
+confirm();
+check('the pay step\'s calls (the payment, its checkout session), with the shop\'s key: curl or stream alone, following no redirect',
+    count(World::$httpCalls) === 2 && keptFromRedirects() && World::$redirect === CHECKOUT_URL);
+
+shop();
+paymenthood(null, [302, '', ['Location' => 'https://elsewhere.example/v2/payments']]);
+$started = confirm();
+check('a payment\'s create answered 302: not followed, the key sent to no other address, the buyer told so as for any refusal',
+    $started === false && messages() === $notStarted && World::$redirect === null && keptFromRedirects());
+
+shop(payment('captured'));
+$page = returnPage(buyerQuery());
+check('the return page\'s read of the payment: curl or stream alone, following no redirect', count(World::$httpCalls) === 1
+    && keptFromRedirects() && World::$orders[ORDER_ID]->order_status === 'C');
+
+shop(payment('captured'));
+paymenthood(payment('captured'), null, null, [302, '', ['Location' => 'https://elsewhere.example/v2/payments/' . PAYMENT_ID]]);
+$page = returnPage(buyerQuery());
+check('a read answered 302: not followed, and taken as a read that tells nothing, the order left as it is', keptFromRedirects()
+    && World::$orders[ORDER_ID]->order_status === 'P' && World::$statusUpdates === []);
+
+shop();
+World::$transports = ['socket'];
+$started = confirm();
+check('a server whose Joomla has neither curl nor stream: no call with the key is made, the buyer asked to try again as when PaymentHood can\'t be reached',
+    $started === false && World::$httpCalls === [] && messages() === $pageNotOpened && World::$redirect === null);
+
+// ---------------------------------------------------------------------------------------------------------------------
 section('The return page');
 
 shop(payment('captured'));

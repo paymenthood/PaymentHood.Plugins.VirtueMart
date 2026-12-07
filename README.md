@@ -11,7 +11,7 @@ Paymenthood dashboard, and you switch providers without changing your store.
 | PHP | 8.0+ |
 | Plugin | `plg_vmpayment_paymenthood` (group `vmpayment`) |
 | Namespace | `PaymentHood\Plugin\Payment\Paymenthood` |
-| Version | 2.2.1 |
+| Version | 2.2.2 |
 | License | GNU General Public License v3 or later |
 
 ## Features
@@ -73,11 +73,29 @@ offer Paymenthood with that app, and the settings say so for it.
 Once connected, the settings also offer:
 
 - **Connect to another project** — runs the same steps again and replaces the connection.
-  Choose the same project to get fresh keys for it.
-- **Disconnect** — first ends both shops' event subscriptions, with each shop's key (an address
-  of none; one Paymenthood cannot be reached for does not stop it), then removes the stored
-  project, app IDs, keys, shop IDs and the events' secrets. The shop takes no Paymenthood
-  payments until it is connected again.
+  Choose the same project to get fresh keys for it. Once the new connection is stored, and
+  before its shops are subscribed, the keys of the connection it replaced (as read just before
+  the store) are retired at Paymenthood as **Disconnect** retires them (below), except that a
+  shop the new connection subscribes again keeps its subscription, and a key the new connection
+  holds is never retired. A connect that fails before then, its store included, leaves the old
+  connection as it was, working, and retires nothing; one Paymenthood did not confirm the old
+  keys' retirement for goes on all the same, and tells you, beside its own result, as Disconnect
+  does.
+- **Disconnect** — reads the connection once, then, for each key of version 2 it holds (in
+  whichever slot), ends its shop's event subscription, with that key (an address of none), and
+  then retires the key at Paymenthood
+  (`DELETE https://console-api.paymenthood.com/api/shop-keys/current`, the key itself as the
+  `Bearer` token), so the keys the shop forgets are no longer valid there. These calls go through
+  Joomla's curl or stream transport alone, following no redirect, and wait 10 seconds at most
+  each. Then it removes the stored project, app IDs, keys, shop IDs and the events' secrets,
+  whatever Paymenthood answered: one it cannot reach does not stop it. The shop takes no
+  Paymenthood payments until it is connected again. Where Paymenthood did not confirm a key's
+  retirement (it could not be reached, or did not answer `204`), or a shop's events' end (no
+  `200`, or the app or shop ID not known), the disconnect tells you so, for each, with a link to
+  the shop's page on the console (the console's apps where the IDs are not known): revoke the key
+  there if it is still active, or stop the events. A token of version 1, or anything that is no
+  key of a known mode, is sent nowhere. Where the shop was connected again while it was being
+  disconnected, that newer connection is kept, and you are told so.
 
 Good to know:
 
@@ -108,7 +126,12 @@ Good to know:
 The plugin calls Paymenthood's [merchant API version 2](https://www.paymenthood.com/developer/v2/)
 at `https://merchant-api.paymenthood.com/v2/apps/{appId}`, with the key of the active app's
 shop (`Authorization: Bearer ph_live_…` or `ph_sandbox_…`); an order's payment is read with the
-key of the app it is of. Every call waits 10 seconds at most to connect and 30 seconds in all. A
+key of the app it is of. Every call waits 10 seconds at most to connect and 30 seconds in all.
+Every call that carries a key (or the connect's code), to either API, goes through Joomla's curl or
+stream transport alone and follows no redirect, so the key reaches Paymenthood's own address alone:
+a `3xx` is the call's answer, a failure as any other. Joomla's socket transport, which follows any
+redirect with the request's headers, is never used for one; where neither curl nor stream is there,
+no such call is made, and the plugin behaves as when Paymenthood can't be reached. A
 refusal is a problem (RFC 9457), logged by its status, code, detail and trace id; a key, a
 token, a signing secret, a buyer's proof or a checkout link that comes back in it, or in a
 transport error, is cut out first.
@@ -304,6 +327,30 @@ git archive --format=zip -o paymenthood-virtuemart.zip v<version> -- . ':(exclud
 Joomla learns of the release from the update server the manifest names, <https://www.paymenthood.com/updates/joomla/plg_vmpayment_paymenthood.xml>. The website builds it from `_data/integrations/virtuemart.yml`: the release raises `software.version` there and puts the zip's SHA-256 in `joomla_update.sha256`, which Joomla checks before it installs the update. `php tests/manifest-check.php` fails when the manifest names another update server, or when the README's table or the head of its version history and the manifest differ.
 
 ## Version history
+
+### 2.2.2 (2026-12-06)
+
+- Disconnect retires the store's keys at Paymenthood: after ending each shop's event subscription,
+  it sends that shop's key to `DELETE /api/shop-keys/current` of the console API, so a key the store
+  forgets is no longer valid there, where 2.2.1 left it valid until the next connect. Where
+  Paymenthood can't be reached, or does not confirm a key retired or a shop's events stopped, the
+  store is disconnected all the same, and the admin is told, for each, to revoke the key there if
+  it is still active, or to stop the events, with a link to its shop's page in the Paymenthood
+  console. Every key of version 2 the store holds is retired, in whichever slot, named by its own
+  mode. These calls follow no redirect (Joomla's curl or stream transport alone, never its socket
+  transport, which follows any) and wait 10 seconds at most; their log lines say the status and the
+  plugin's own reason, nothing of Paymenthood's answer. The connection is read once, and a newer
+  one stored while the store was being disconnected is kept, the admin told so.
+- A connect that replaces a connection (**Connect to another project**, or a reconnect to the same
+  project) retires the old connection's keys the same way, once the new connection is stored and
+  before its shops are subscribed: an old shop the new connection subscribes again keeps its
+  subscription, so no event is dropped in between, and a connect that fails, its store included,
+  leaves the old connection working, its keys not retired.
+- Every call that carries the shop's key, the merchant API's payment calls included (a payment, its
+  checkout session, its reads, the app and its gateways), and the connect's own calls, goes through
+  Joomla's curl or stream transport alone and follows no redirect, so a redirect never takes a key
+  to another address; a `3xx` is handled as the call's failure. Where neither transport is there,
+  no such call is made, as when Paymenthood can't be reached.
 
 ### 2.2.1 (2026-12-03)
 
