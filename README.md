@@ -11,7 +11,7 @@ PaymentHood dashboard, and you switch providers without changing your store.
 | PHP | 8.0+ |
 | Plugin | `plg_vmpayment_paymenthood` (group `vmpayment`) |
 | Namespace | `PaymentHood\Plugin\Payment\Paymenthood` |
-| Version | 2.2.2 |
+| Version | 2.2.3 |
 | License | GNU General Public License v3 or later |
 
 ## Features
@@ -143,8 +143,10 @@ transport error, is cut out first.
   (`GET /v2/apps/{appId}/payment-profiles?currency={code}`, asked once per request; gateways that
   cannot be read take none).
 - **Pay** — the order's payment, `POST /v2/apps/{appId}/payments`: the order's ID as its
-  reference and as its order, the order's total in the method's payment currency (as `"12.50"`),
-  automatic capture, the customer (`USER-<VirtueMart user id>`, or `guest-<order ID>` for a guest,
+  reference and as its order, the order's total in the method's payment currency, in that
+  currency's own decimals (ISO 4217: `"12.50"` of EUR, `"1234"` of JPY, `"1.500"` of KWD),
+  rounded once, half up, as the buyer is shown it (a yen's fraction of a tax, 1358.5, is `"1359"`;
+  a total converted from the shop's own currency is rounded so too), automatic capture, the customer (`USER-<VirtueMart user id>`, or `guest-<order ID>` for a guest,
   the same at each try, with the bill-to names, e-mail, and telephone where it is in E.164) and
   the buyer's return address. An order whose ID has more than nine digits gets no payment: its
   events could not name it. Once the payment's reference, status and amount are the order's, it is
@@ -193,8 +195,8 @@ A payment's state sets its order's status, as the order's own payment method map
 | `created`, `pending`, `authorized` | nothing changes yet; an `authorized` payment held for review is a note in the order's history, once, naming what was authorized |
 | a `status` this version does not know, or none | nothing |
 
-Money counts only in version 2's form: a decimal string of digits with at most two decimals (no
-sign, no exponent, never a number) and a currency. The payment is read with the short timeout,
+Money counts only in version 2's form: a decimal string of digits with no more decimals than its
+currency has (no sign, no exponent, never a number) and a currency. The payment is read with the short timeout,
 outside any lock; then, under a short lock of the order's row, its binding, the revision it
 applied, what it is owed now (its total as the row has it, in the payment currency, as the pay
 step charges it; a shop whose payment currency is not its own converts at the rate of that
@@ -327,6 +329,10 @@ git archive --format=zip -o paymenthood-virtuemart.zip v<version> -- . ':(exclud
 Joomla learns of the release from the update server the manifest names, <https://www.paymenthood.com/updates/joomla/plg_vmpayment_paymenthood.xml>. The website builds it from `_data/integrations/virtuemart.yml`: the release raises `software.version` there and puts the zip's SHA-256 in `joomla_update.sha256`, which Joomla checks before it installs the update. `php tests/manifest-check.php` fails when the manifest names another update server, or when the README's table or the head of its version history and the manifest differ.
 
 ## Version history
+
+### 2.2.3 (2026-12-09)
+
+- Amounts in their currency's own decimals: an order in a currency whose amounts have other than two decimals, such as Japanese yen (JPY, none) or Kuwaiti dinar (KWD, three), pays: its amount is sent in the currency's own decimals (`1500` yen, not `1500.00`, which PaymentHood refuses), and every amount PaymentHood answers, captured or refunded, is read in them, in the order's notes and on the buyer's result page too. A total with a fraction its currency cannot hold (a fraction of a yen a tax left) is rounded once, half up, as the store shows it to the buyer. Two-decimal currencies, USD and EUR among them, are as before.
 
 ### 2.2.2 (2026-12-06)
 

@@ -223,6 +223,11 @@ namespace PaymenthoodChecks {
             self::$http       = null;
             self::$transports = ['socket', 'curl', 'stream'];
 
+            // The vendor's currency alone (a check's own payment currency goes with the shop)
+            \shopFunctions::$codes     = [];
+            \vmPSPlugin::$rates        = [];
+            FakeVendorModel::$accepted = '47';
+
             self::request();
         }
 
@@ -1016,6 +1021,9 @@ namespace PaymenthoodChecks {
 
     final class FakeVendorModel
     {
+        /** The currencies the vendor takes, by id: its own (47) unless a check adds another. */
+        public static string $accepted = '47';
+
         public function getVendor($id = null)
         {
             return (object) ['vendor_currency' => 47];
@@ -1023,7 +1031,7 @@ namespace PaymenthoodChecks {
 
         public function getVendorAndAcceptedCurrencies($id)
         {
-            return ['vendor_currency' => 47, 'all_currencies' => '47'];
+            return ['vendor_currency' => 47, 'all_currencies' => self::$accepted];
         }
     }
 }
@@ -1362,9 +1370,12 @@ namespace {
         /** What a currency's id reads as: the vendor's currency, EUR, unless a check sets another, or none (''). */
         public static string $code = 'EUR';
 
+        /** The codes of a check's other currencies, by id (a payment currency that is not the vendor's): the rest read as $code. */
+        public static array $codes = [];
+
         public static function getCurrencyByID($id, $fld = 'currency_name')
         {
-            return self::$code;
+            return self::$codes[(int) $id] ?? self::$code;
         }
     }
 
@@ -1457,9 +1468,15 @@ namespace {
             return true;
         }
 
+        /** A check's rates from the vendor's currency, by currency id: any other id is the vendor's own (1). */
+        public static array $rates = [];
+
+        /** VirtueMart's: an amount of the vendor's currency in another, at its rate, rounded to two decimals whatever the currency. */
         static function getAmountInCurrency($amount, $currencyId)
         {
-            return ['value' => round((float) $amount, 2), 'display' => number_format((float) $amount, 2)];
+            $value = round((float) $amount * (self::$rates[(int) $currencyId] ?? 1.0), 2);
+
+            return ['value' => $value, 'display' => number_format($value, 2)];
         }
     }
 }

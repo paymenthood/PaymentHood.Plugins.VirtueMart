@@ -101,21 +101,6 @@ class PaymentHelper
     }
 
     /**
-     * Format currency amount with symbol
-     */
-    public static function formatCurrency(float $amount, string $currencyCode): string
-    {
-        $symbols = [
-            'USD' => '$', 'EUR' => '€', 'GBP' => '£',
-            'JPY' => '¥', 'CAD' => '$', 'AUD' => '$',
-        ];
-
-        $symbol = $symbols[strtoupper($currencyCode)] ?? $currencyCode;
-
-        return $symbol . number_format($amount, 2);
-    }
-
-    /**
      * Write one structured event line to the plugin log, through Joomla's logger.
      * Line: date/time, priority, then "[stage] message".
      * See INTEGRATION_GUIDE.md Section 21 (Logging & Observability Standard).

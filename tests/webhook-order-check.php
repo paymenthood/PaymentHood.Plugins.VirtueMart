@@ -12,8 +12,10 @@
 // Joomla do around them (the vmplg controller, the response, the session).
 
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\CurrencyDecimals;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\WebhookSignature;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
+use PaymenthoodChecks\FakeVendorModel;
 use PaymenthoodChecks\World;
 
 // A check for the command line, and nothing a web server should answer with. (The manifest does not install tests/.)
@@ -1966,6 +1968,115 @@ firstRead(payment('captured', ['dispute' => ['status' => 'open'], 'readyForFulfi
 readAgain(payment('captured', $opened));
 check('an open dispute that gains its reason: noted again, with the reason', note() === noteOfDispute('fraudulent')
     && notesKept() === ['dispute' => 'open f4d089ec', 'paid' => '0']);
+
+section('Amounts in their currency\'s own decimals (ISO 4217): JPY none, EUR and USD two, KWD three');
+
+check('the decimals are ISO 4217\'s, as PaymentHood keeps them: JPY and its like none, KWD three, CLF four, any other two',
+    CurrencyDecimals::of('JPY') === 0 && CurrencyDecimals::of(' jpy ') === 0 && CurrencyDecimals::of('KRW') === 0
+    && CurrencyDecimals::of('XOF') === 0 && CurrencyDecimals::of('KWD') === 3 && CurrencyDecimals::of('TND') === 3
+    && CurrencyDecimals::of('CLF') === 4 && CurrencyDecimals::of('UYW') === 4 && CurrencyDecimals::of('EUR') === 2
+    && CurrencyDecimals::of('USD') === 2 && CurrencyDecimals::of('XYZ') === 2);
+check('an amount is written in them: "1234" of JPY, "12.50" of USD, "1.500" of KWD, a float\'s noise away',
+    CurrencyDecimals::format(1234.0, 'JPY') === '1234' && CurrencyDecimals::format('1234.00000', 'JPY') === '1234'
+    && CurrencyDecimals::format(1233.9999999999998, 'JPY') === '1234' && CurrencyDecimals::format(12.5, 'USD') === '12.50'
+    && CurrencyDecimals::format(12, 'USD') === '12.00' && CurrencyDecimals::format(0.1 + 0.2, 'EUR') === '0.30'
+    && CurrencyDecimals::format(1.5, 'KWD') === '1.500');
+check('a fraction the currency cannot hold is rounded once, half up, as VirtueMart shows it: 1358.5 yen "1359", 12.345 dollars "12.35"',
+    CurrencyDecimals::format(1358.5, 'JPY') === '1359' && CurrencyDecimals::format(1358.49999, 'JPY') === '1358'
+    && CurrencyDecimals::format(12.345, 'USD') === '12.35' && CurrencyDecimals::format(999.995, 'USD') === '1000.00');
+check('once, never first to other decimals (1.4999999994 yen is "1"), and a large amount with no float\'s noise',
+    CurrencyDecimals::format(1.4999999994, 'JPY') === '1' && CurrencyDecimals::format(100000000.01, 'USD') === '100000000.01');
+check('a value PaymentHood wrote is read in its currency\'s minor units, with no more decimals than it has',
+    CurrencyDecimals::minorUnits('1234', 'JPY') === '1234' && CurrencyDecimals::minorUnits('12.50', 'USD') === '1250'
+    && CurrencyDecimals::minorUnits('12.5', 'USD') === '1250' && CurrencyDecimals::minorUnits('1.500', 'KWD') === '1500'
+    && CurrencyDecimals::minorUnits('0', 'JPY') === '0' && CurrencyDecimals::minorUnits('1234.00', 'JPY') === null
+    && CurrencyDecimals::minorUnits('12.500', 'USD') === null && CurrencyDecimals::minorUnits('1e3', 'JPY') === null);
+check('and written back from them', CurrencyDecimals::fromMinorUnits('500', 'JPY') === '500'
+    && CurrencyDecimals::fromMinorUnits('250', 'EUR') === '2.50' && CurrencyDecimals::fromMinorUnits('5', 'EUR') === '0.05'
+    && CurrencyDecimals::fromMinorUnits('1500', 'KWD') === '1.500');
+
+/** The amount the pay step sent for the order, of a shop in $currency whose order's total is $total; PaymentHood answers $create. */
+function sentFor(string $currency, float $total, ?array $create = null): ?array
+{
+    shopFunctions::$code = $currency;
+    shop();
+    World::$orders[ORDER_ID]->order_total = $total;
+    paymenthood(null, $create);
+    confirm();
+    $creates = calls('POST', '/v2/apps/' . World::SANDBOX_APP . '/payments');
+
+    return json_decode((string) ($creates[0]['body'] ?? ''), true)['amount'] ?? null;
+}
+
+$yen = static function (string $status = 'captured', array $fields = []): array {
+    return payment($status, $fields + ['amount' => ['value' => '1234', 'currency' => 'JPY'],
+        'capturedAmount' => $status === 'captured' ? ['value' => '1234', 'currency' => 'JPY'] : null]);
+};
+
+check('a yen shop\'s order of 1234.00 is paid as "1234" JPY, and its row keeps that', sentFor('JPY', 1234.0, [201, json($yen('created'))])
+    === ['value' => '1234', 'currency' => 'JPY'] && World::$redirect === CHECKOUT_URL
+    && (row()['payment_order_total'] ?? null) === '1234' && (row()['payment_currency'] ?? '') === 'JPY');
+check('a dollar shop\'s order of 12.5 as "12.50" USD', sentFor('USD', 12.5, [201, json(payment('created',
+    ['amount' => ['value' => '12.50', 'currency' => 'USD']]))]) === ['value' => '12.50', 'currency' => 'USD']
+    && World::$redirect === CHECKOUT_URL);
+check('a dinar shop\'s order of 1.234 as "1.234" KWD, its third decimal kept', sentFor('KWD', 1.234, [201, json(payment('created',
+    ['amount' => ['value' => '1.234', 'currency' => 'KWD']]))]) === ['value' => '1.234', 'currency' => 'KWD']
+    && World::$redirect === CHECKOUT_URL);
+
+check('a yen total with a fraction (of a tax, 1358.5) is paid as VirtueMart shows it, rounded half up to "1359", and the buyer'
+    . ' goes to pay it', sentFor('JPY', 1358.5, [201, json($yen('created', ['amount' => ['value' => '1359', 'currency' => 'JPY']]))])
+    === ['value' => '1359', 'currency' => 'JPY'] && World::$redirect === CHECKOUT_URL);
+check('a yen total that rounds to no yen (0.4) is no payment: nothing is sent', sentFor('JPY', 0.4) === null);
+
+shopFunctions::$code = 'EUR';
+shop();
+shopFunctions::$codes             = [72 => 'JPY'];
+vmPSPlugin::$rates                = [72 => 160.37];
+FakeVendorModel::$accepted        = '47,72';
+World::$methods[World::METHOD_ID] = World::method(['payment_currency' => 72]);
+World::$orders[ORDER_ID]->payment_currency_id = 72;
+paymenthood(null, [201, json(payment('created', ['amount' => ['value' => '2005', 'currency' => 'JPY']]))]);
+confirm();
+$creates = calls('POST', '/v2/apps/' . World::SANDBOX_APP . '/payments');
+check('a euro shop\'s order paid in yen: VirtueMart\'s conversion (2004.63) rounded to whole yen, "2005" JPY, as the buyer is shown it',
+    (json_decode((string) ($creates[0]['body'] ?? ''), true)['amount'] ?? null) === ['value' => '2005', 'currency' => 'JPY']
+    && World::$redirect === CHECKOUT_URL);
+
+shopFunctions::$code = 'JPY';
+shop($yen(), false);
+World::recordPayment(ORDER_ID, PAYMENT_ID, World::SANDBOX_APP);
+World::$orders[ORDER_ID]->order_total = 1234.0;
+$answer = sandboxEvent();
+check('a yen payment captured as "1234" confirms the order of 1234.00, and is kept as paid', $answer[0] === 200
+    && World::$orders[ORDER_ID]->order_status === 'C' && (row()['paymenthood_payment_state'] ?? '') === 'paid');
+
+shop($yen(), false);
+World::recordPayment(ORDER_ID, PAYMENT_ID, World::SANDBOX_APP);
+World::$orders[ORDER_ID]->order_total = 1234.0;
+$page = returnPage(buyerQuery());
+check('so does the buyer\'s return, whose card shows the total in whole yen', World::$orders[ORDER_ID]->order_status === 'C'
+    && strpos($page['html'], '<p class="phrc-amt">1,234</p><p class="phrc-cur">JPY</p>') !== false);
+
+shop($yen('captured', ['capturedAmount' => ['value' => '1233', 'currency' => 'JPY']]), false);
+World::recordPayment(ORDER_ID, PAYMENT_ID, World::SANDBOX_APP);
+World::$orders[ORDER_ID]->order_total = 1234.0;
+sandboxEvent();
+check('one yen short confirms nothing, and the log says what the order is owed in yen', World::$orders[ORDER_ID]->order_status === 'P'
+    && logged('does not cover what the order is owed now, 1234 JPY'));
+
+shop($yen('captured', ['capturedAmount' => ['value' => '1234.00', 'currency' => 'JPY']]), false);
+World::recordPayment(ORDER_ID, PAYMENT_ID, World::SANDBOX_APP);
+World::$orders[ORDER_ID]->order_total = 1234.0;
+sandboxEvent();
+check('a yen amount written with decimals ("1234.00") is not version 2\'s money of JPY: nothing confirmed',
+    World::$orders[ORDER_ID]->order_status === 'P' && logged('the payment has no captured amount'));
+
+check('a yen refund of a part is noted in whole yen, beside the capture in whole yen', stateAfter($yen('captured', ['refundedAmount' => ['value' => '500', 'currency' => 'JPY'],
+    'readyForFulfillment' => false]), 'C') === 'C' && note() === noteOfRefund('500 JPY', '1234 JPY'));
+check('and one of the whole capture, "1234", refunds the order', stateAfter($yen('captured', ['refundedAmount' => ['value' => '1234',
+    'currency' => 'JPY'], 'readyForFulfillment' => false]), 'C') === 'R');
+
+shopFunctions::$code = 'EUR';
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('The order in the administrator');

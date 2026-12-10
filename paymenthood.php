@@ -64,6 +64,7 @@ use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AdminTheme;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
+use PaymentHood\Plugin\Payment\Paymenthood\Helper\CurrencyDecimals;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentTable;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\WebhookSignature;
@@ -643,7 +644,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return false;
         }
 
-        $request = $this->buildPaymentRequest($vmOrder, (float) $due['value'], $currency_code_3, $returnUrl);
+        $request = $this->buildPaymentRequest($vmOrder, $due, $returnUrl);
         if ($request === null) {
             $this->log('plgVmConfirmedOrder: order amount is zero, order ' . $orderId, 'warning', 'pay.amount');
             vmError(vmText::_('VMPAYMENT_PAYMENTHOOD_PAYMENT_ERROR_CREATE_FAILED'), 'VMPAYMENT_PAYMENTHOOD_PAYMENT_NOT_STARTED');
@@ -862,9 +863,9 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /** Whether a payment's money object is the request's: the same amount, as a strict decimal string, in the same currency. */
     private static function sameMoney($a, array $b): bool
     {
-        $cents = self::centsOf($a);
+        $minor = self::minorUnitsOf($a);
 
-        return $cents !== null && $a['currency'] === $b['currency'] && $cents === self::centsOf($b);
+        return $minor !== null && $a['currency'] === $b['currency'] && $minor === self::minorUnitsOf($b);
     }
 
     // =========================================================================
@@ -2064,9 +2065,9 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /** The note of what was refunded, beside what was captured; none where no amount above zero is told in version 2's form. */
     private static function refundNote(array $payment): array
     {
-        $cents = self::centsOf($payment['refundedAmount'] ?? null);
+        $minor = self::minorUnitsOf($payment['refundedAmount'] ?? null);
 
-        if ($cents === null || $cents === '0') {
+        if ($minor === null || $minor === '0') {
             return [];
         }
 
@@ -2089,7 +2090,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         }
 
         $captured = $payment['capturedAmount'] ?? null;
-        $value    = $hold . ' ' . (self::centsOf($captured) !== null ? self::money($captured) : '-');
+        $value    = $hold . ' ' . (self::minorUnitsOf($captured) !== null ? self::money($captured) : '-');
 
         if ($hold === 'review' && ($payment['status'] ?? null) !== 'captured') {
             return ['hold' => [$value, vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_HOLD_REVIEW_AUTHORIZED', $payment['paymentId'],
@@ -2105,7 +2106,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /** An amount as a note says it, "12.50 EUR"; where it is none in version 2's form, "not told". */
     private static function amountOf($money): string
     {
-        return self::centsOf($money) !== null ? self::money($money) : vmText::_('VMPAYMENT_PAYMENTHOOD_NOTE_NO_AMOUNT');
+        return self::minorUnitsOf($money) !== null ? self::money($money) : vmText::_('VMPAYMENT_PAYMENTHOOD_NOTE_NO_AMOUNT');
     }
 
     /** A text PaymentHood tells (a dispute's reason), in letters, digits, spaces and . , _ : - alone, 100 at most; '' for none. */
@@ -2122,8 +2123,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     {
         $gateway       = is_string($payment['gateway']['type'] ?? null) ? $payment['gateway']['type'] : '';
         $transactionId = is_string($payment['gateway']['transactionId'] ?? null) ? $payment['gateway']['transactionId'] : '';
-        $captured      = self::centsOf($payment['capturedAmount'] ?? null) !== null ? self::money($payment['capturedAmount']) : '';
-        $refunded      = !in_array(self::centsOf($payment['refundedAmount'] ?? null), [null, '0'], true) ? self::money($payment['refundedAmount']) : '';
+        $captured      = self::minorUnitsOf($payment['capturedAmount'] ?? null) !== null ? self::money($payment['capturedAmount']) : '';
+        $refunded      = !in_array(self::minorUnitsOf($payment['refundedAmount'] ?? null), [null, '0'], true) ? self::money($payment['refundedAmount']) : '';
         $dispute       = self::told($payment['dispute']['status'] ?? null);
         $reason        = self::told($payment['dispute']['reason'] ?? null);
 
@@ -2195,7 +2196,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
      *   'pending'             not paid yet (created, pending, authorized), which changes nothing yet
      *   'unknown'             a status this version does not know, or none: nothing is done with it
      * A refund is weighed against the captured amount alone, both in the order's currency and in the strict form of
-     * version 2's money (centsOf()): one that is not tells nothing of the whole, and moves nothing.
+     * version 2's money (minorUnitsOf()): one that is not tells nothing of the whole, and moves nothing.
      */
     private static function stateOf(array $payment, string $currency): string
     {
@@ -2206,12 +2207,12 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $status = $payment['status'];
 
         if ($status === 'captured') {
-            $captured = self::centsIn($payment['capturedAmount'] ?? null, $currency);
-            $refunded = self::centsIn($payment['refundedAmount'] ?? null, $currency);
+            $captured = self::minorUnitsIn($payment['capturedAmount'] ?? null, $currency);
+            $refunded = self::minorUnitsIn($payment['refundedAmount'] ?? null, $currency);
             $dispute  = is_array($payment['dispute'] ?? null) ? ($payment['dispute']['status'] ?? null) : null;
             $refund   = $captured !== null && $refunded !== null ? $refunded : '0';
 
-            if ($refund !== '0' && $captured !== '0' && self::compareCents($refund, $captured) >= 0) {
+            if ($refund !== '0' && $captured !== '0' && self::compareMinorUnits($refund, $captured) >= 0) {
                 return 'refunded';
             }
 
@@ -2242,26 +2243,31 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     private static function shortOfOrder(array $payment, array $due): string
     {
         $captured = $payment['capturedAmount'] ?? null;
-        $cents    = self::centsOf($captured);
+        $minor    = self::minorUnitsOf($captured);
 
-        if ($cents === null) {
-            return 'the payment has no captured amount (a decimal string of at most two decimals, in a currency)';
+        if ($minor === null) {
+            return 'the payment has no captured amount (a decimal string of no more decimals than its currency has, in a currency)';
         }
 
         if ($captured['currency'] !== $due['currency']) {
             return 'the captured amount is in ' . $captured['currency'] . ', not in ' . $due['currency'] . ', which the order is owed in';
         }
 
-        $owed = self::centsOf($due);
+        $owed = self::minorUnitsOf($due);
 
-        return $owed !== null && $owed !== '0' && self::compareCents($cents, $owed) >= 0
+        return $owed !== null && $owed !== '0' && self::compareMinorUnits($minor, $owed) >= 0
             ? ''
             : 'the captured amount does not cover what the order is owed now, ' . $due['value'] . ' ' . $due['currency'];
     }
 
     /**
      * What an order is owed: its total (in the vendor's currency) in the method's payment currency for the order, as the
-     * pay step charges it. ['value' => a decimal string of two decimals, 'currency' => its ISO 4217 code]
+     * pay step charges it. ['value' => decimal text in the payment currency's decimals (Helper\CurrencyDecimals: "1234" of
+     * JPY, "12.50" of EUR), 'currency' => its ISO 4217 code]
+     *
+     * In the vendor's own currency it is the order's total, in another payment currency VirtueMart's conversion at its
+     * rate; either rounded once, half up, to the payment currency's decimals, as the buyer is shown it
+     * (CurrencyDecimals::format(): a yen fraction a tax left, 1234.5, is "1235").
      *
      * @param mixed $orderTotal        The order's order_total
      * @param mixed $paymentCurrencyId The order's payment_currency_id
@@ -2270,50 +2276,49 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     {
         $method = clone $method;
         self::getPaymentCurrency($method, $paymentCurrencyId);
-        $total = vmPSPlugin::getAmountInCurrency($orderTotal, $method->payment_currency);
+        $currency = (string) shopFunctions::getCurrencyByID($method->payment_currency, 'currency_code_3');
+        $vendor   = VmModel::getModel('vendor')->getVendorAndAcceptedCurrencies($method->virtuemart_vendor_id);
+        $value    = (int) $method->payment_currency === (int) ($vendor['vendor_currency'] ?? 0)
+            ? (float) $orderTotal
+            : (float) (vmPSPlugin::getAmountInCurrency($orderTotal, $method->payment_currency)['value'] ?? 0);
 
-        return [
-            'value'    => number_format(round((float) ($total['value'] ?? 0), 2), 2, '.', ''),
-            'currency' => (string) shopFunctions::getCurrencyByID($method->payment_currency, 'currency_code_3'),
-        ];
+        return ['value' => CurrencyDecimals::format($value, $currency), 'currency' => $currency];
     }
 
     /**
-     * A money object's amount in minor units (cents), as a string of digits ('0' for none): null unless it is version 2's
-     * strict form, a value that is a decimal string of digits with at most two decimals (no sign, no exponent, never a
-     * number) and a currency of three capitals.
+     * A money object's amount in its currency's minor units (cents of EUR, yen of JPY), as a string of digits ('0' for
+     * none): null unless it is version 2's strict form, a value that is a decimal string of digits with no more decimals
+     * than its currency has (no sign, no exponent, never a number) and a currency of three capitals.
      */
-    private static function centsOf($money): ?string
+    private static function minorUnitsOf($money): ?string
     {
         if (!is_array($money) || !is_string($money['value'] ?? null) || !is_string($money['currency'] ?? null)
-            || preg_match('/\A[A-Z]{3}\z/', $money['currency']) !== 1
-            || preg_match('/\A([0-9]{1,15})(?:\.([0-9]{1,2}))?\z/', $money['value'], $parts) !== 1) {
+            || preg_match('/\A[A-Z]{3}\z/', $money['currency']) !== 1) {
             return null;
         }
 
-        $cents = ltrim($parts[1] . str_pad($parts[2] ?? '', 2, '0'), '0');
-
-        return $cents === '' ? '0' : $cents;
+        return CurrencyDecimals::minorUnits($money['value'], $money['currency']);
     }
 
-    /** centsOf() of a money object in $currency alone, else null. */
-    private static function centsIn($money, string $currency): ?string
+    /** minorUnitsOf() of a money object in $currency alone, else null. */
+    private static function minorUnitsIn($money, string $currency): ?string
     {
-        return is_array($money) && ($money['currency'] ?? null) === $currency ? self::centsOf($money) : null;
+        return is_array($money) && ($money['currency'] ?? null) === $currency ? self::minorUnitsOf($money) : null;
     }
 
-    /** -1, 0 or 1 as cents $a are fewer than, as many as, or more than cents $b (centsOf()'s, of any length). */
-    private static function compareCents(string $a, string $b): int
+    /**
+     * -1, 0 or 1 as minor units $a are fewer than, as many as, or more than minor units $b of the same currency
+     * (minorUnitsOf()'s, of any length).
+     */
+    private static function compareMinorUnits(string $a, string $b): int
     {
         return strlen($a) !== strlen($b) ? (strlen($a) < strlen($b) ? -1 : 1) : (strcmp($a, $b) <=> 0);
     }
 
-    /** A money object in the strict form as a note says it: "2.50 EUR". */
+    /** A money object in the strict form as a note says it, in its currency's decimals: "2.50 EUR", "500 JPY". */
     private static function money(array $money): string
     {
-        $cents = str_pad((string) self::centsOf($money), 3, '0', STR_PAD_LEFT);
-
-        return substr($cents, 0, -2) . '.' . substr($cents, -2) . ' ' . $money['currency'];
+        return CurrencyDecimals::fromMinorUnits((string) self::minorUnitsOf($money), $money['currency']) . ' ' . $money['currency'];
     }
 
     /** Whether an answer is a payment of version 2 of this id, with its status. */
@@ -2616,20 +2621,19 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     /**
      * The order's payment request (POST /v2/apps/{appId}/payments): the order's id as its reference and as its order,
-     * the amount in the payment currency, automatic capture, its customer, and the buyer's return address. null for an
-     * order of nothing to pay.
+     * what it is owed in the payment currency (amountDue()'s), automatic capture, its customer, and the buyer's return
+     * address. null for an order of nothing to pay.
      *
      * The customer is the shop's own id of the buyer: USER-<VirtueMart user id>, or for a guest guest-<order id>, the same
      * at each try of the order, so the order's request sent again is the same input. With it go the names, the e-mail and
      * the telephone of the bill-to address; the telephone only in E.164, which is the one form PaymentHood keeps. Every
      * field PaymentHood does not know is refused, so nothing else is sent.
      */
-    private function buildPaymentRequest(object $order, float $amount, string $currency, string $returnUrl): ?array
+    private function buildPaymentRequest(object $order, array $due, string $returnUrl): ?array
     {
         $orderId = (int) ($order->virtuemart_order_id ?? 0);
-        $amount  = round($amount, 2);
 
-        if ($amount <= 0) {
+        if ((float) $due['value'] <= 0) {
             return null;
         }
 
@@ -2650,8 +2654,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
         return [
             'referenceId' => (string) $orderId,
-            // Two decimals: every currency PaymentHood takes has them.
-            'amount'      => ['value' => number_format($amount, 2, '.', ''), 'currency' => $currency],
+            // In the currency's own decimals: "1234" of JPY, "12.50" of EUR.
+            'amount'      => ['value' => $due['value'], 'currency' => $due['currency']],
             'captureMode' => 'automatic',
             'customer'    => $customer,
             'order'       => ['id' => (string) $orderId, 'description' => 'Order #' . $orderId],
@@ -2709,7 +2713,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $iconPath  = '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/>';
         }
 
-        $amountFmt   = number_format($amount, 2);
+        $amountFmt   = number_format($amount, CurrencyDecimals::of($currencyCode));
         $currEsc     = htmlspecialchars(strtoupper($currencyCode), ENT_QUOTES, 'UTF-8');
         $titleEsc    = htmlspecialchars($title,    ENT_QUOTES, 'UTF-8');
         $subtitleEsc = htmlspecialchars($subtitle, ENT_QUOTES, 'UTF-8');
