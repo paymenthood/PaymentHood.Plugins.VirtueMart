@@ -1,7 +1,8 @@
 <?php
 /**
  * PaymentHood Providers Overview Field
- * Renders: 5-column provider icon grid fetched from public API (cached 24h)
+ * Renders: 5-column grid of the providers' logos, from the merchant API's list of providers, which anyone may read, as the
+ * site keeps it an hour (Service\ProviderList)
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
@@ -10,10 +11,9 @@ namespace PaymentHood\Plugin\Payment\Paymenthood\Field;
 
 defined('_JEXEC') or die;
 
-use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\PaymentHelper;
-use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ProviderList;
 
 class ProvidersoverviewField extends FormField
 {
@@ -25,58 +25,13 @@ class ProvidersoverviewField extends FormField
 
     public function getInput(): string
     {
-        $providers = $this->fetchProviders();
-        return $this->renderGrid($providers);
+        return $this->renderGrid(ProviderList::read([PaymentHelper::class, 'log']));
     }
 
-    // ── Provider fetch with 24-hour file cache ───────────────────────────────
-
-    private function fetchProviders(): array
+    /** A value the list holds as text, '' for one that is none (null where a provider has no such logo). */
+    private static function text($value): string
     {
-        // Kept 24 hours, as JSON, in the site's own cache: never a file of the system's temp folder, which other sites of a
-        // shared server may share and write. Only a list that shows a logo is kept: one fetched while PaymentHood sent no
-        // icons showed an empty wall for a day. A cache that fails in any way leaves the page as it would be without one.
-        $cache = null;
-
-        try {
-            $cache = Factory::getCache('plg_vmpayment_paymenthood', 'output');
-            $cache->setCaching(true);
-            $cache->setLifeTime(24 * 60);
-
-            $cached = $cache->get('providers_v2');
-            $cached = is_string($cached) ? json_decode($cached, true) : null;
-            if (is_array($cached) && $this->hasIcon($cached)) {
-                return $cached;
-            }
-        } catch (\Throwable $e) {
-            $cache = null;
-        }
-
-        // Fetch from public API (no authentication required)
-        $data = (new ApiClient('', '', [PaymentHelper::class, 'log']))->fetchProviders();
-
-        if ($cache !== null && $this->hasIcon($data)) {
-            try {
-                $cache->store((string) json_encode($data, JSON_UNESCAPED_SLASHES), 'providers_v2');
-            } catch (\Throwable $e) {
-                // A cache that can't be written costs a fetch on the next page, nothing more.
-            }
-        }
-
-        return $data;
-    }
-
-    /** Whether a list has a provider with a logo the wall can show: it shows a provider by its logo alone. */
-    private function hasIcon(array $providers): bool
-    {
-        foreach ($providers as $provider) {
-            if (is_array($provider) && ($this->isSafeIconUrl((string) ($provider['iconUri1'] ?? ''))
-                    || $this->isSafeIconUrl((string) ($provider['iconUri2'] ?? '')))) {
-                return true;
-            }
-        }
-
-        return false;
+        return is_string($value) ? $value : '';
     }
 
     // ── Grid HTML ────────────────────────────────────────────────────────────
@@ -96,39 +51,40 @@ class ProvidersoverviewField extends FormField
                 continue;
             }
 
-            $name     = (string) ($provider['provider'] ?? '');
-            $iconUri1 = (string) ($provider['iconUri1'] ?? '');
-            $iconUri2 = (string) ($provider['iconUri2'] ?? '');
+            // Its name as it writes it ("Authorize.Net"), else its word; its logo for a light background and its logo for a dark one.
+            $name      = self::text($provider['name'] ?? null) !== '' ? self::text($provider['name']) : self::text($provider['type'] ?? null);
+            $lightLogo = self::text($provider['logo'] ?? null);
+            $darkLogo  = self::text($provider['darkLogo'] ?? null);
 
             // Security: only allow https:// or data: URIs
-            $iconUri1 = $this->isSafeIconUrl($iconUri1) ? $iconUri1 : '';
-            $iconUri2 = $this->isSafeIconUrl($iconUri2) ? $iconUri2 : '';
+            $lightLogo = ProviderList::isSafeLogo($lightLogo) ? $lightLogo : '';
+            $darkLogo  = ProviderList::isSafeLogo($darkLogo) ? $darkLogo : '';
 
-            if ($iconUri1 === '' && $iconUri2 === '') {
+            if ($lightLogo === '' && $darkLogo === '') {
                 continue;
             }
 
-            $defaultSrc  = $iconUri1 !== '' ? $iconUri1 : $iconUri2;
+            $defaultSrc  = $lightLogo !== '' ? $lightLogo : $darkLogo;
 
             // One logo per brand: a type whose logo another type showed is left out (Tap's two types share one).
             if (isset($shownLogos[$defaultSrc])) {
                 continue;
             }
             $shownLogos[$defaultSrc] = true;
-            $fallbackSrc = $iconUri1 !== '' ? $iconUri2 : '';
+            $fallbackSrc = $lightLogo !== '' ? $darkLogo : '';
 
             $nameEsc        = htmlspecialchars($name,        ENT_QUOTES, 'UTF-8');
             $defaultSrcEsc  = htmlspecialchars($defaultSrc,  ENT_QUOTES, 'UTF-8');
-            $iconUri1Esc    = htmlspecialchars($iconUri1,     ENT_QUOTES, 'UTF-8');
-            $iconUri2Esc    = htmlspecialchars($iconUri2,     ENT_QUOTES, 'UTF-8');
-            $fallbackSrcEsc = htmlspecialchars($fallbackSrc,  ENT_QUOTES, 'UTF-8');
+            $lightLogoEsc   = htmlspecialchars($lightLogo,   ENT_QUOTES, 'UTF-8');
+            $darkLogoEsc    = htmlspecialchars($darkLogo,    ENT_QUOTES, 'UTF-8');
+            $fallbackSrcEsc = htmlspecialchars($fallbackSrc, ENT_QUOTES, 'UTF-8');
 
             $tiles .= <<<HTML
 <div class="ph-provider-item ph-is-loading" title="{$nameEsc}">
     <img
         src="{$defaultSrcEsc}"
-        data-light-src="{$iconUri1Esc}"
-        data-dark-src="{$iconUri2Esc}"
+        data-light-src="{$lightLogoEsc}"
+        data-dark-src="{$darkLogoEsc}"
         data-fallback-src="{$fallbackSrcEsc}"
         class="ph-provider-art"
         alt="{$nameEsc}"
@@ -149,12 +105,5 @@ HTML;
         return '<div class="ph-providers-card">'
             . '<div class="ph-providers-grid">' . $tiles . '</div>'
             . '</div>';
-    }
-
-    private function isSafeIconUrl(string $url): bool
-    {
-        return $url !== ''
-            && (str_starts_with($url, 'https://')
-                || str_starts_with($url, 'data:image/'));
     }
 }

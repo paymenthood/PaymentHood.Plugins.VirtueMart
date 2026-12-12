@@ -70,7 +70,7 @@ class PaymentHelper
     }
 
     /**
-     * A text with every secret of a form the plugin knows cut out: a key of the merchant API version 2, a signing secret,
+     * A text with every secret of a form the plugin knows cut out: a shop's key of the merchant API, a signing secret,
      * a Bearer token, a buyer's proof and a checkout session's link. The last guard of the log and of the payment the
      * plugin table keeps: a value that came back in a refusal's detail, a transport error or an answer is never kept whole.
      */

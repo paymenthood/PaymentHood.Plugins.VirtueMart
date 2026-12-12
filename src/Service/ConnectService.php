@@ -8,14 +8,14 @@
  *   start()      An admin pressed Connect. A state and a secret (the code verifier) are made and kept
  *                in the admin's session as the pending connect, with the site's address as this
  *                request of the admin's has it; the browser goes to the console with the return
- *                address, the secret's hash (the code challenge) and the merchant API whose keys the
- *                shop takes (version 2).
+ *                address, the secret's hash (the code challenge) and the connect's protocol the
+ *                plugin speaks (3).
  *   complete()   The console sent the browser back with a project id and a one-minute code. The
- *                pending connect is checked and used up, the code and the secret are traded for a key
- *                of each of the project's two apps' shops, and the answer is stored whole or not at
- *                all. Once it is stored, the connection it replaced has its keys retired at
- *                PaymentHood, as a disconnect does. Then each shop is subscribed to its payment
- *                events, at the shop's events address:
+ *                pending connect is checked and used up, the code and the secret are traded at the
+ *                merchant API for a key of each of the project's two apps' shops, and the answer is
+ *                stored whole or not at all. Once it is stored, the connection it replaced has its
+ *                keys retired at PaymentHood, as a disconnect does. Then each shop is subscribed to
+ *                its payment events, at the shop's events address:
  *                an app whose subscription failed takes no payment until a connect sets it.
  *   disconnect() An admin pressed Disconnect. Each shop's event subscription is ended and its key retired at
  *                PaymentHood, then the stored connection is removed, whatever PaymentHood answered, where it is
@@ -215,7 +215,9 @@ class ConnectService
 
             if ($answer['code'] !== 200) {
                 PaymentHelper::log(
-                    sprintf('Connect refused by PaymentHood - nothing stored | projectId=%s http=%d', $projectId, $answer['code']),
+                    sprintf(self::outcomeUnknown($answer['code'])
+                        ? 'Connect outcome not known (no answer, or a fault of PaymentHood\'s): the trade may have happened - nothing stored | projectId=%s http=%d'
+                        : 'Connect refused by PaymentHood - nothing stored | projectId=%s http=%d', $projectId, $answer['code']),
                     'warning',
                     'connect.exchange'
                 );
@@ -224,9 +226,11 @@ class ConnectService
 
             $connection = self::readAnswer($answer['data'], $projectId);
 
+            // An answer not understood is a trade that happened: PaymentHood made the keys, and may have retired an older one.
             if ($connection === null) {
                 PaymentHelper::log('Connect answer incomplete - nothing stored | projectId=' . $projectId, 'error', 'connect.exchange');
-                return self::result('error', 'PaymentHood\'s answer was not understood. Nothing was changed. Press Connect to try again.');
+                return self::result('error', 'PaymentHood\'s answer was not understood, so the shop was not connected here, though PaymentHood may have'
+                    . ' made its keys and retired an older one. Press Connect to connect again.');
             }
 
             // The Bearer token each shop's events will carry: a new one at every connect, so none is
@@ -267,8 +271,11 @@ class ConnectService
 
             // The connection this one replaced (another project's, or this project's own at a reconnect) has its keys
             // retired as a disconnect retires them, so none the shop forgot stays valid at PaymentHood. Only once the new
-            // one is stored: a connect that fails before then leaves the old connection working, with its keys.
-            $oldWarnings = self::retireConnection($stored['credentials'], $connection, 'connect.replace');
+            // one is stored: a connect that fails before then leaves the old connection working, with its keys. Its old
+            // subscriptions are read before the new ones are set; this site's own events address is of the request that
+            // started the connect (the new connection's site address), never of the old connection, a copy's included.
+            $oldWarnings = self::retireConnection($stored['credentials'], $connection,
+                self::ownEventsUrls([(string) ($connection['site_url'] ?? '')]), 'connect.replace');
 
             // Subscribe each app's shop to its payment events, with the shop's own key: the events address and the
             // Bearer token its events carry. The connection is stored by now. A subscription that failed is a step the
@@ -289,8 +296,9 @@ class ConnectService
 
                 if ($eventsUrl !== '') {
                     try {
+                        // the key's own shop: its app's path names no shop
                         $api   = new ApiClient($connection[$mode . '_app_id'], $connection[$mode . '_token'], [PaymentHelper::class, 'log']);
-                        $reply = $api->setEventSubscription($connection[$mode . '_shop_id'], $eventsUrl, $connection[$mode . '_webhook_secret']);
+                        $reply = $api->setEventSubscription($eventsUrl, $connection[$mode . '_webhook_secret']);
                         $ok    = $reply['status'] === 200;
                     } catch (\Throwable $e) {
                         self::logFailure('connect.events', 'Event subscription failed unexpectedly', $e);
@@ -373,10 +381,12 @@ class ConnectService
 
             // One read, before any call: every call is made with what it holds, and the connection is removed only where
             // it is still that one. PaymentHood unreachable never keeps the shop connected, and the admin is told of each
-            // key or shop's events it did not confirm.
+            // key or shop's events it did not confirm, or left. This site's own events address is of this admin's request,
+            // never of the stored connection, which a copy of another site (its cloned database) holds too.
             $stored   = ConnectionStore::read();
             $current  = $stored['connection'];
-            $warnings = self::retireConnection($stored['credentials'], [], 'connect.disconnect');
+            $warnings = self::retireConnection($stored['credentials'], [], self::ownEventsUrls([rtrim(Uri::root(), '/') . '/']),
+                'connect.disconnect');
 
             // A connect that is still waiting for the console must not bring a connection back.
             $this->clearPending();
@@ -499,20 +509,31 @@ class ConnectService
     // ── Retiring a connection the shop forgets ───────────────────────────────
 
     /**
-     * For each key of version 2 of a connection the shop is about to forget (the stored one at a disconnect, the one a
-     * connect replaced), whatever slot it sits in: its shop's event subscription is ended, so PaymentHood stops posting
-     * events the shop no longer takes, and then the key is retired, so it does not stay valid at PaymentHood once the shop
-     * no longer has it. Anything else in a slot (a token of version 1, a key of no known mode or form) is sent nowhere.
+     * For each shop's key of a connection the shop is about to forget (the stored one at a disconnect, the one a connect
+     * replaced), whatever slot it sits in, its shop's subscription is read with it first, and decides what is done, as this
+     * site may be a copy of the store (a staging site of its cloned database, which holds the store's own keys), whose key
+     * is the store's too:
+     *   - to this site's own events address: the subscription is ended, so PaymentHood stops posting events the shop no
+     *     longer takes, and the key is retired, so it does not stay valid once the shop no longer has it;
+     *   - none: the key is retired;
+     *   - to another site's address: neither is touched, as that site takes the shop's events (this site is a copy of it, or
+     *     another store took the shop), and the admin is told so;
+     *   - not read (no answer, a fault of PaymentHood's, an answer not understood, or no app id to ask at): neither is
+     *     touched, and the admin is told so;
+     *   - refused (401): the key works no more, so there is nothing to retire.
+     * Anything else in a slot (a token a connect before 2.2.0 stored, a key of no known mode or form) is sent nowhere.
      * Every key's mode and form are settled before the first call.
      *
-     * @param array  $credentials The connection forgotten, as ConnectionStore::read()'s 'credentials', read once
-     * @param array  $next        The connection that replaced it, [] for none. A shop it subscribes is not ended (its new
-     *                            subscription replaces the old one; ending it would drop its events), and a key of it is
-     *                            never retired.
-     * @param string $stage       The log's stage
-     * @return array A warning for each shop's events and each key PaymentHood did not confirm ended or retired
+     * @param array    $credentials The connection forgotten, as ConnectionStore::read()'s 'credentials', read once
+     * @param array    $next        The connection that replaced it, [] for none. A shop it subscribes is not ended (its new
+     *                              subscription replaces the old one; ending it would drop its events), and a key of it is
+     *                              never sent.
+     * @param string[] $ownUrls     This site's own events addresses (ownEventsUrls()'s)
+     * @param string   $stage       The log's stage
+     * @return array For each app, a warning of its shop's events or key PaymentHood did not confirm ended or retired, or
+     *               the sentence of what was left, and why
      */
-    private static function retireConnection(array $credentials, array $next, string $stage): array
+    private static function retireConnection(array $credentials, array $next, array $ownUrls, string $stage): array
     {
         $slots = [];
 
@@ -523,7 +544,7 @@ class ConnectService
 
             if ($mode === '') {
                 if ($key !== '') {
-                    PaymentHelper::log('Key not sent | slot=' . $slot . ' appId=' . $appId . ' status=none reason=not_a_v2_key', 'info', $stage);
+                    PaymentHelper::log('Key not sent | slot=' . $slot . ' appId=' . $appId . ' status=none reason=not_a_key', 'info', $stage);
                 }
 
                 continue;
@@ -533,25 +554,134 @@ class ConnectService
         }
 
         $warnings = [];
+        $replaced = $next !== [];
 
         foreach ($slots as $slot) {
             $api   = new ApiClient($slot['appId'], $slot['key'], [PaymentHelper::class, 'log']);
             $where = 'env=' . $slot['mode'] . ' appId=' . $slot['appId'];
 
-            if (self::subscribes($next, $slot['appId'], $slot['shopId'])) {
-                PaymentHelper::log('Events kept | ' . $where . ' status=none reason=subscribed_again', 'info', $stage);
-            } elseif (!self::endEvents($api, $slot['appId'], $slot['shopId'], $where, $stage)) {
-                $warnings[] = self::warning('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_EVENTS_NOT_STOPPED', $slot['mode'], $slot['appId'], $slot['shopId']);
+            // a key the new connection holds too is never sent, nor its shop's events touched: they are the new connection's
+            if ($replaced && in_array($slot['key'], [(string) ($next['live_token'] ?? ''), (string) ($next['sandbox_token'] ?? '')], true)) {
+                PaymentHelper::log('Key kept | ' . $where . ' status=none reason=held_by_the_new_connection', 'info', $stage);
+
+                continue;
             }
 
-            if ($next !== [] && in_array($slot['key'], [(string) ($next['live_token'] ?? ''), (string) ($next['sandbox_token'] ?? '')], true)) {
-                PaymentHelper::log('Key kept | ' . $where . ' status=none reason=held_by_the_new_connection', 'info', $stage);
-            } elseif (!self::retireKey($api, $where, $stage)) {
+            $subscription = self::readSubscription($api, $slot['appId'], $ownUrls);
+
+            switch ($subscription['state']) {
+                case 'key_gone':
+                    PaymentHelper::log('Key not sent | ' . $where . ' status=401 reason=key_no_longer_works (nothing to retire)', 'info', $stage);
+
+                    continue 2;
+
+                case 'unread':
+                    PaymentHelper::log('Key and events left | ' . $where . ' status=' . $subscription['status'] . ' reason=' . $subscription['reason'],
+                        'warning', $stage);
+                    $warnings[] = self::left($replaced ? 'PLG_VMPAYMENT_PAYMENTHOOD_LEFT_UNREAD_REPLACED'
+                        : 'PLG_VMPAYMENT_PAYMENTHOOD_LEFT_UNREAD_CLEARED', $slot['mode'], '');
+
+                    continue 2;
+
+                case 'another_site':
+                    PaymentHelper::log('Key and events left | ' . $where . ' status=200 reason=another_site (the shop\'s events go to another'
+                        . ' site\'s address: this site is a copy of it, or another store took the shop)', 'info', $stage);
+                    $warnings[] = self::left($replaced ? 'PLG_VMPAYMENT_PAYMENTHOOD_LEFT_OTHER_SITE_REPLACED'
+                        : 'PLG_VMPAYMENT_PAYMENTHOOD_LEFT_OTHER_SITE_CLEARED', $slot['mode'], self::siteOf($subscription['url']));
+
+                    continue 2;
+
+                case 'none':
+                    PaymentHelper::log('Events ended | ' . $where . ' status=200 reason=no_subscription', 'info', $stage);
+                    break;
+
+                default:
+                    // this site's own: ended, but where the new connection subscribes the shop again, or may (its id lost
+                    // where the new connection has its app: a shop is one app's), whose events its end would drop until then
+                    if (self::subscribes($next, $slot['appId'], $slot['shopId'])) {
+                        PaymentHelper::log('Events kept | ' . $where . ' status=none reason=subscribed_again', 'info', $stage);
+                    } elseif ($slot['shopId'] === '' && self::hasApp($next, $slot['appId'])) {
+                        PaymentHelper::log('Events not ended | ' . $where . ' status=none reason=no_shop_id', 'warning', $stage);
+                        $warnings[] = self::warning('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_EVENTS_NOT_STOPPED', $slot['mode'], $slot['appId'], $slot['shopId']);
+                    } elseif (!self::endEvents($api, $where, $stage)) {
+                        $warnings[] = self::warning('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_EVENTS_NOT_STOPPED', $slot['mode'], $slot['appId'], $slot['shopId']);
+                    }
+            }
+
+            if (!self::retireKey($api, $where, $stage)) {
                 $warnings[] = self::warning('PLG_VMPAYMENT_PAYMENTHOOD_DISCONNECT_KEY_NOT_RETIRED', $slot['mode'], $slot['appId'], $slot['shopId']);
             }
         }
 
         return $warnings;
+    }
+
+    /**
+     * A shop's subscription, read with its key, which names its own shop: 'own' (its events come to one of $ownUrls), 'none'
+     * (it has none), 'another_site' (they go to another site's address, 'url'), 'key_gone' (refused, 401: the key works no
+     * more) or 'unread' (no answer, any other refusal, an answer not understood, or no app id to ask at; 'status' and
+     * 'reason' say which). Nothing is logged here.
+     *
+     * @return array ['state' => string, 'url' => string, 'status' => int|string, 'reason' => string]
+     */
+    private static function readSubscription(ApiClient $api, string $appId, array $ownUrls): array
+    {
+        if ($appId === '') {
+            return ['state' => 'unread', 'url' => '', 'status' => 'none', 'reason' => 'no_app_id'];
+        }
+
+        try {
+            $read = $api->getEventSubscription();
+        } catch (\Throwable $e) {
+            $read = ['status' => 0, 'json' => null];
+        }
+
+        if ($read['status'] === 401) {
+            return ['state' => 'key_gone', 'url' => '', 'status' => 401, 'reason' => ''];
+        }
+
+        $url = is_array($read['json']) && array_key_exists('url', $read['json']) ? $read['json']['url'] : false;
+
+        if ($read['status'] !== 200 || ($url !== null && !is_string($url))) {
+            return ['state' => 'unread', 'url' => '', 'status' => $read['status'], 'reason' => $read['status'] === 200
+                ? 'subscription_not_understood' : 'subscription_' . self::failureReason($read['status'])];
+        }
+
+        if ($url === null || $url === '') {
+            return ['state' => 'none', 'url' => '', 'status' => 200, 'reason' => ''];
+        }
+
+        return ['state' => self::isOwnAddress($url, $ownUrls) ? 'own' : 'another_site', 'url' => $url, 'status' => 200, 'reason' => ''];
+    }
+
+    /** The admin's one sentence of a key and its shop's events left as they were, and why, as HTML. */
+    private static function left(string $textKey, string $mode, string $site): array
+    {
+        return [
+            'type' => 'warning',
+            'text' => htmlspecialchars(sprintf(Text::_($textKey), self::modeName($mode), $site), ENT_QUOTES, 'UTF-8'),
+        ];
+    }
+
+    /**
+     * Another site's events address as the admin knows the site: its host, with a port of no default, a folder below its
+     * root, and a scheme other than https, written ("shop.example", "shop.example/staging", "http://shop.example").
+     */
+    private static function siteOf(string $url): string
+    {
+        $parts = parse_url($url);
+
+        if (!is_array($parts) || !isset($parts['host'])) {
+            return substr($url, 0, 100);
+        }
+
+        $scheme  = strtolower((string) ($parts['scheme'] ?? ''));
+        $port    = $parts['port'] ?? null;
+        $default = ['https' => 443, 'http' => 80][$scheme] ?? null;
+        $folder  = rtrim(str_replace('\\', '/', dirname((string) ($parts['path'] ?? '/'))), '/.');
+
+        return ($scheme !== 'https' ? $scheme . '://' : '') . strtolower($parts['host']) . ($port !== null && $port !== $default ? ':' . $port : '')
+            . ($folder !== '' ? $folder : '');
     }
 
     /** Whether $connection (a connection being stored, [] for none) subscribes the shop of that app and id to its events. */
@@ -568,20 +698,27 @@ class ConnectService
         return false;
     }
 
-    /**
-     * End a shop's events: whether PaymentHood confirmed it (200). Not asked where the app or the shop is not known. One log
-     * line either way: the status and the plugin's own reason, nothing PaymentHood or the transport said.
-     */
-    private static function endEvents(ApiClient $api, string $appId, string $shopId, string $where, string $stage): bool
+    /** Whether $connection (a connection being stored, [] for none) has an app of that id. */
+    private static function hasApp(array $connection, string $appId): bool
     {
-        if ($appId === '' || $shopId === '') {
-            PaymentHelper::log('Events not ended | ' . $where . ' status=none reason=' . ($appId === '' ? 'no_app_id' : 'no_shop_id'), 'warning', $stage);
-
-            return false;
+        foreach (['live', 'sandbox'] as $mode) {
+            if ($connection !== [] && $appId !== '' && strcasecmp($appId, (string) ($connection[$mode . '_app_id'] ?? '')) === 0) {
+                return true;
+            }
         }
 
+        return false;
+    }
+
+    /**
+     * End a shop's events, its subscription read as this site's own (readSubscription()), with its key, which names its own
+     * shop: whether PaymentHood confirmed it (200). One log line either way: the status and the plugin's own reason, nothing
+     * PaymentHood or the transport said.
+     */
+    private static function endEvents(ApiClient $api, string $where, string $stage): bool
+    {
         try {
-            $status = $api->endEventSubscription($shopId)['status'];
+            $status = $api->endEventSubscription()['status'];
         } catch (\Throwable $e) {
             self::logFailure($stage, 'Ending the event subscription failed unexpectedly', $e);
             $status = 0;
@@ -596,6 +733,68 @@ class ConnectService
         PaymentHelper::log('Events not ended | ' . $where . ' status=' . $status . ' reason=' . self::failureReason($status), 'warning', $stage);
 
         return false;
+    }
+
+    /**
+     * This site's own events addresses: of Joomla's https:// Live Site, and of this site's address as the admin's request has
+     * it (a disconnect's own, or the one that started a connect), where each is an https:// one. Never of a stored
+     * connection's address: a copy of another site (its cloned database) holds that site's.
+     *
+     * @param string[] $sites This site's address as the admin's request has it
+     * @return string[]
+     */
+    private static function ownEventsUrls(array $sites): array
+    {
+        $urls = [];
+
+        foreach (array_merge([self::liveSite()], $sites) as $site) {
+            if (self::isHttpsUrl($site)) {
+                $urls[] = self::eventsUrl(rtrim($site, '/') . '/');
+            }
+        }
+
+        return array_values(array_unique($urls));
+    }
+
+    /**
+     * Whether a subscription's address is one of these, by the rule the five plugins share: the scheme and the host compare
+     * without case; a port written as its scheme's default (443 of https, 80 of http) is none written; the path and the
+     * query compare exactly as written, with no decoding; http and https are different addresses. (Anything else written,
+     * a user or a fragment, compares as written too: none of this installation's addresses has one.)
+     */
+    private static function isOwnAddress(string $url, array $ownUrls): bool
+    {
+        $key = self::addressKey($url);
+
+        foreach ($ownUrls as $own) {
+            if ($key !== '' && $key === self::addressKey($own)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /** An address in the one form isOwnAddress() compares addresses by: '' for one that is no absolute address. */
+    private static function addressKey(string $url): string
+    {
+        $parts = parse_url($url);
+
+        if (!is_array($parts) || !isset($parts['scheme'], $parts['host'])) {
+            return '';
+        }
+
+        $scheme  = strtolower($parts['scheme']);
+        $port    = $parts['port'] ?? null;
+        $default = ['https' => 443, 'http' => 80][$scheme] ?? null;
+
+        return $scheme . '://'
+            . (isset($parts['user']) ? $parts['user'] . (isset($parts['pass']) ? ':' . $parts['pass'] : '') . '@' : '')
+            . strtolower($parts['host'])
+            . ($port !== null && $port !== $default ? ':' . $port : '')
+            . ($parts['path'] ?? '')
+            . (isset($parts['query']) ? '?' . $parts['query'] : '')
+            . (isset($parts['fragment']) ? '#' . $parts['fragment'] : '');
     }
 
     /**
@@ -730,15 +929,15 @@ class ConnectService
         Factory::getApplication()->getSession()->remove(self::SESSION_KEY);
     }
 
-    // ── The answer of POST /api/projects/{projectId}/connections ─────────────
+    // ── The answer of POST /v1/projects/{projectId}/connections ──────────────
 
     /**
      * The connection an answer holds, in ConnectionStore's keys (without the events' Bearer tokens),
      * or null unless the answer is whole: the project that was asked for, and exactly one live app
-     * and one sandbox app, of two ids, each with its id, its shop's id, its shop's key of the merchant API
-     * version 2 (ph_live_... for the live app, ph_sandbox_... for the sandbox app) and the secret its
-     * shop's events are signed with. An answer of version 1's tokens is no whole answer: the shop
-     * makes no call with one.
+     * and one sandbox app, of two ids, each with its id, its shop's id, its shop's key, apiKey
+     * (ph_live_... for the live app, ph_sandbox_... for the sandbox app) and the secret its shop's
+     * events are signed with. An answer of any other token is no whole answer: the shop makes no
+     * call with one.
      */
     private static function readAnswer($data, string $projectId): ?array
     {
@@ -798,13 +997,28 @@ class ConnectService
     }
 
     /**
-     * What to tell the admin when PaymentHood did not answer 200.
+     * Whether a trade not answered 200 may have happened all the same: its answer lost (no answer at all, as a timeout or a
+     * connection broken once the code was sent), or a fault of PaymentHood's (5xx), where it may have made the keys and
+     * retired an older one. A refusal (4xx) changes no key.
+     */
+    private static function outcomeUnknown(int $status): bool
+    {
+        return $status === 0 || $status >= 500;
+    }
+
+    /**
+     * What to tell the admin when PaymentHood did not answer 200: never "nothing was changed" where the trade may have
+     * happened (outcomeUnknown()).
      */
     private static function exchangeFailureMessage(array $answer): string
     {
+        if (self::outcomeUnknown($answer['code'])) {
+            return htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_OUTCOME_UNKNOWN'), ENT_QUOTES, 'UTF-8');
+        }
+
         switch ($answer['code']) {
             case 401:
-                return 'Paymenthood\'s authorization ran out before it was used: it lives one minute. Press Connect to try again.';
+                return 'PaymentHood\'s authorization ran out before it was used: it lives one minute. Press Connect to try again.';
 
             case 403:
                 return 'PaymentHood refused the connection: the authorization was not made for this shop\'s request, '
@@ -814,28 +1028,13 @@ class ConnectService
                 return htmlspecialchars(Text::_('PLG_VMPAYMENT_PAYMENTHOOD_CONNECT_CODE_USED'), ENT_QUOTES, 'UTF-8');
 
             case 400:
-                if (self::isProjectClosed($answer['data'])) {
+                if (ApiClient::problem(['status' => 400, 'json' => $answer['data']])['code'] === 'projectClosed') {
                     return 'This project is closed. Press Connect and choose another project.';
                 }
                 break;
         }
 
-        return 'PaymentHood could not be reached, or it refused the request. Nothing was changed. Press Connect to try again.';
-    }
-
-    private static function isProjectClosed($data): bool
-    {
-        if (!is_array($data)) {
-            return false;
-        }
-
-        foreach (['typeName', 'TypeName', 'typeFullName', 'TypeFullName'] as $key) {
-            if (is_string($data[$key] ?? null) && str_ends_with($data[$key], 'ProjectClosedException')) {
-                return true;
-            }
-        }
-
-        return false;
+        return 'PaymentHood refused the connect. Nothing was changed. Press Connect to try again.';
     }
 
     // ── Small helpers ────────────────────────────────────────────────────────
@@ -879,7 +1078,6 @@ class ConnectService
         return $connection['project_name'] !== '' ? $connection['project_name'] : $connection['project_id'];
     }
 
-    /** base64url without padding */
     /**
      * The shop's currency, its vendor's (VirtueMart's main vendor), as its ISO 4217 code in capitals; '' where it can't be
      * read. VirtueMart's classes are loaded as its own extensions load them, where the request has not.
@@ -909,6 +1107,7 @@ class ConnectService
         return preg_match('/^[A-Z]{3}$/D', $code) === 1 ? $code : '';
     }
 
+    /** base64url without padding */
     private static function base64Url(string $bytes): string
     {
         return rtrim(strtr(base64_encode($bytes), '+/', '-_'), '=');

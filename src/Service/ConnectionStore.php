@@ -13,9 +13,9 @@
  * custom_data is no field of any form: Joomla's Save loads the row, binds the form's fields and stores the row again, so
  * it stays as it was.
  *
- * Tokens of the merchant API version 1 are no connection: a connection made before 2.2.0 (in custom_data, whole or
- * damaged), or the one a version up to 2.0.13 left in the params, is read only to be named as one to connect again (isV2(),
- * read()['legacy']); nothing is carried over, and a connect or a disconnect removes the params' old values.
+ * Tokens of the API the plugin used before 2.2.0 are no connection: a connection made before 2.2.0 (in custom_data, whole
+ * or damaged), or the one a version up to 2.0.13 left in the params, is read only to be named as one to connect again
+ * (isUsable(), read()['legacy']); nothing is carried over, and a connect or a disconnect removes the params' old values.
  *
  * @license GNU General Public License version 3 or later; see LICENSE.txt
  */
@@ -34,8 +34,8 @@ class ConnectionStore
      *   site_url                 the site's public address (its root, with a trailing slash) as the admin's request that
      *                            started the connect had it: where Joomla has no https:// Live Site, the buyer's return
      *                            address and the events address are made of it, never of a buyer's request's host
-     *   *_token                  the key of the app's shop ("ph_live_..." / "ph_sandbox_..."), or a token of version 1 that
-     *                            a connect before 2.2.0 stored, which no call is made with
+     *   *_token                  the key of the app's shop ("ph_live_..." / "ph_sandbox_..."), or a token of the API before
+     *                            it that a connect before 2.2.0 stored, which no call is made with
      *   *_shop_id                the shop the key is of, in its app
      *   *_webhook_secret         the Bearer token the shop's events carry: the plugin sets it with the event subscription
      *                            at the connect, and checks it on each event
@@ -74,7 +74,7 @@ class ConnectionStore
         'sandbox_token',
     ];
 
-    /** The settings form's fields in which versions up to 2.0.13 kept their connection: tokens of version 1. */
+    /** The settings form's fields in which versions up to 2.0.13 kept their connection: tokens of the API before 2.2.0. */
     const LEGACY_PARAMS = [
         'project_id',
         'sandbox_app_id',
@@ -130,7 +130,7 @@ class ConnectionStore
 
         return [
             'connection'  => $connection,
-            // A stored value that is no whole connection, but still holds a token of version 1, is one to make again too.
+            // A stored value that is no whole connection, but still holds a token of before 2.2.0, is one to make again too.
             'legacy'      => self::legacyValues($params) + ($connection === [] ? self::survivingTokens($customData) : []),
             'params'      => $params,
             'credentials' => self::credentials($customData),
@@ -139,8 +139,9 @@ class ConnectionStore
 
     /**
      * What the stored value holds for each slot, whole connection or not: its token, app id and shop id ('' for one it
-     * lacks). A disconnect, and a connect that replaces a connection, retire every key of version 2 among them, so a key
-     * a damaged value still holds does not stay valid at PaymentHood once the shop forgets it.
+     * lacks). A disconnect, and a connect that replaces a connection, retire every shop's key among them where its shop's
+     * events come to this site, so a key a damaged value still holds does not stay valid at PaymentHood once the shop forgets
+     * it.
      *
      * @return array ['live' => ['token' => string, 'app_id' => string, 'shop_id' => string], 'sandbox' => [...]]
      */
@@ -181,8 +182,8 @@ class ConnectionStore
 
     /**
      * What a stored value that is no whole connection (damaged, or cut short) still holds of one an earlier version made: a
-     * token of version 1 (a live or sandbox token that is no key of version 2), with the project and the app ids beside
-     * it, for the settings to name as one to connect again. [] where it holds no such token.
+     * token of before 2.2.0 (a live or sandbox token that is no shop's key), with the project and the app ids beside it,
+     * for the settings to name as one to connect again. [] where it holds no such token.
      */
     private static function survivingTokens(string $json): array
     {
@@ -216,11 +217,11 @@ class ConnectionStore
     }
 
     /**
-     * Whether a connection is one the plugin calls PaymentHood with: both apps' ids, both keys of the merchant API
-     * version 2 (each of its own kind), both events' Bearer tokens and both signing secrets. A connection made before
-     * 2.2.0 is not, and no call is made with its tokens.
+     * Whether a connection is one the plugin calls PaymentHood with: both apps' ids, both shops' keys (each of its own
+     * kind), both events' Bearer tokens and both signing secrets. A connection made before 2.2.0 is not, and no call is
+     * made with its tokens.
      */
-    public static function isV2(array $connection): bool
+    public static function isUsable(array $connection): bool
     {
         foreach (['live', 'sandbox'] as $mode) {
             foreach (['_app_id', '_webhook_secret', '_webhook_signing_secret'] as $value) {

@@ -1,5 +1,5 @@
 <?php
-// Plain-PHP checks of the plugin's payments on PaymentHood's merchant API version 2: the Standard Webhooks signature of
+// Plain-PHP checks of the plugin's payments on PaymentHood's merchant API version 1: the Standard Webhooks signature of
 // every event, the proof that the return page is opened by the order's buyer, the pay step's payment and checkout session,
 // the return page, the events and the states they set, and a connection made before 2.2.0, which counts as none. No Joomla,
 // no VirtueMart:
@@ -278,7 +278,7 @@ const PAYMENT_ID   = '06ABQ3Z1M8K2XRWD';
 const CHECKOUT_URL = 'https://checkout-api.paymenthood.com/api/sessions/s_9fK2mQ7xL4pW8vZ1';
 const MERCHANT     = 'https://merchant-api.paymenthood.com';
 
-/** A payment of order ORDER_ID as Paymenthood's merchant API version 2 answers it, in $status, with $fields in place of its own. */
+/** A payment of order ORDER_ID as Paymenthood's merchant API version 1 answers it, in $status, with $fields in place of its own. */
 function payment(string $status = 'created', array $fields = []): array
 {
     return $fields + [
@@ -293,7 +293,8 @@ function payment(string $status = 'created', array $fields = []): array
         'review'              => ['status' => 'notRequired', 'reasons' => []],
         'readyForFulfillment' => $status === 'captured',
         'revision'            => '639010134724410000',
-        'gateway'             => ['type' => 'Stripe', 'transactionId' => 'pi_3Q8xTx2eZvKYlo2C'],
+        'gatewayId'           => '7f3c9e2a-41d8-4b6e-9a05-3c8d2e1f4b7a',
+        'provider'            => ['type' => 'stripe', 'transactionId' => 'pi_3Q8xTx2eZvKYlo2C'],
         'createTime'          => '2026-12-02T09:30:00Z',
         'updateTime'          => '2026-12-02T09:31:00Z',
     ];
@@ -305,53 +306,91 @@ function json($value): string
     return (string) json_encode($value, JSON_UNESCAPED_SLASHES);
 }
 
-/** A refusal of version 2: a problem (RFC 9457). */
+/** A refusal of the merchant API: a problem (RFC 9457), its type a link of no version. */
 function problem(int $status, string $code, string $detail = ''): string
 {
-    return json(['type' => 'https://paymenthood.com/developer/v2/#errors', 'title' => 'Refused', 'status' => $status,
+    return json(['type' => 'https://paymenthood.com/developer/#errors', 'title' => 'Refused', 'status' => $status,
         'detail' => $detail, 'code' => $code, 'traceId' => '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01']);
 }
 
 /**
+ * A gateway of the app as the merchant API version 1 lists it: its provider (its word, its name and its logos), the kind of
+ * method it takes and how a payer pays through it on the checkout page, with $fields in place of its own.
+ */
+function gateway(string $type = 'stripe', string $name = 'Stripe', array $waysToPay = ['card', 'providerPage'], array $fields = []): array
+{
+    return $fields + [
+        'gatewayId'         => '0b1c2d3e-4f5a-4b6c-8d7e-' . substr(md5($type), 0, 12),
+        'name'              => $name . ' (EUR)',
+        'provider'          => ['type' => $type, 'name' => $name,
+            'logo' => 'https://checkout.paymenthood.com/api/provider-logos/' . strtolower($type) . '.webp', 'darkLogo' => null],
+        'currency'          => 'EUR',
+        'paymentMethodType' => 'card',
+        'canSaveMethods'    => true,
+        'waysToPay'         => $waysToPay,
+    ];
+}
+
+/** PaymentHood's list of providers, as GET /v1/providers answers it: each one's word, its name as it writes it, and its logos. */
+const PROVIDERS = [
+    ['type' => 'payPal', 'name' => 'PayPal', 'logo' => 'https://checkout.paymenthood.com/api/provider-logos/paypal.webp', 'darkLogo' => null],
+    ['type' => 'stripe', 'name' => 'Stripe', 'logo' => 'https://checkout.paymenthood.com/api/provider-logos/stripe.webp', 'darkLogo' => null],
+    ['type' => 'tapAed', 'name' => 'Tap (AED)', 'logo' => 'https://checkout.paymenthood.com/api/provider-logos/tapaed.webp', 'darkLogo' => null],
+];
+
+/**
  * Paymenthood's side. The order's payment is $payment (none: null), which a lookup by its reference and a read by its id
  * answer. A create answers $create (by default 201 and a new payment, 'created'), a checkout session $session (by default
- * 201 and CHECKOUT_URL), a read by id $read where given, the app's gateways for a currency $profiles (by default one).
+ * 201 and CHECKOUT_URL), a read by id $read where given, the app's gateways for a currency $gateways (by default one), the
+ * list of providers $providers (by default PROVIDERS).
  */
-function paymenthood(?array $payment, ?array $create = null, ?array $session = null, ?array $read = null, ?array $profiles = null): void
+function paymenthood(?array $payment, ?array $create = null, ?array $session = null, ?array $read = null, ?array $gateways = null,
+    ?array $providers = null): void
 {
-    World::$http = static function (string $method, string $url) use ($payment, $create, $session, $read, $profiles): array {
+    World::$http = static function (string $method, string $url) use ($payment, $create, $session, $read, $gateways, $providers): array {
         $path = (string) parse_url($url, PHP_URL_PATH);
 
-        if ($method === 'POST' && preg_match('#^/v2/apps/[^/]+/payments$#', $path) === 1) {
+        if ($method === 'POST' && preg_match('#^/v1/apps/[^/]+/payments$#', $path) === 1) {
             return $create ?? [201, json(payment('created'))];
         }
 
-        if ($method === 'GET' && preg_match('#^/v2/apps/[^/]+/payments$#', $path) === 1) {
+        if ($method === 'GET' && preg_match('#^/v1/apps/[^/]+/payments$#', $path) === 1) {
             return [200, json(['payments' => $payment === null ? [] : [$payment]])];
         }
 
-        if ($method === 'GET' && preg_match('#^/v2/apps/[^/]+/payments/([^/]+)$#', $path, $match) === 1) {
+        if ($method === 'GET' && preg_match('#^/v1/apps/[^/]+/payments/([^/]+)$#', $path, $match) === 1) {
             return $read ?? ($payment !== null && $match[1] === $payment['paymentId']
                 ? [200, json($payment)]
                 : [404, problem(404, 'notFound', "Payment '{$match[1]}' was not found.")]);
         }
 
-        if ($method === 'POST' && preg_match('#^/v2/apps/[^/]+/payments/[^/]+/checkout-sessions$#', $path) === 1) {
+        if ($method === 'POST' && preg_match('#^/v1/apps/[^/]+/payments/[^/]+/checkout-sessions$#', $path) === 1) {
             return $session ?? [201, json(['sessionId' => '06ABQ41C2NVJ7H5T', 'paymentId' => PAYMENT_ID, 'url' => CHECKOUT_URL,
                 'status' => 'open', 'createTime' => '2026-12-02T09:30:00Z', 'expireTime' => '2026-12-03T09:30:00Z'])];
         }
 
-        if ($method === 'GET' && preg_match('#^/v2/apps/[^/]+/payment-profiles$#', $path) === 1) {
-            return $profiles ?? [200, json([['profileId' => '7', 'name' => 'Stripe', 'providerType' => 'Stripe', 'currency' => 'EUR',
-                'paymentMethodType' => 'card', 'canSaveMethods' => true]])];
+        if ($method === 'GET' && preg_match('#^/v1/apps/[^/]+/gateways$#', $path) === 1) {
+            return $gateways ?? [200, json([gateway()])];
         }
 
-        if ($method === 'GET' && substr($path, -strlen('/payment-checkout-methods')) === '/payment-checkout-methods') {
-            return [200, '[]'];
+        if ($method === 'GET' && $path === '/v1/providers') {
+            return $providers ?? [200, json(PROVIDERS)];
         }
 
         return [404, ''];
     };
+}
+
+/** Whether a call is the read of PaymentHood's list of providers, which the comment of an order's status change names its provider by. */
+function isProvidersRead(array $call): bool
+{
+    return $call['method'] === 'GET' && $call['url'] === MERCHANT . '/v1/providers';
+}
+
+/** The calls of a request but the read of the list of providers. */
+function callsButProviders(): array
+{
+    return array_values(array_filter(World::$httpCalls, static function (array $call): bool { return !isProvidersRead($call); }));
 }
 
 /** The calls the plugin made with $method to an address of Paymenthood that ends in $path (its query aside). */
@@ -366,13 +405,14 @@ function calls(string $method, string $path): array
 
 /**
  * Whether every call the plugin made waited 10 s at most to connect and 30 s at most in all; a read of a payment by its id,
- * which an order waits on, 5 s and 10 s.
+ * which an order waits on, 5 s and 10 s, and so the read of the list of providers that its order's comment names.
  */
 function timedOut(): bool
 {
     foreach (World::$httpCalls as $call) {
         $curl  = $call['options']['transport.curl'] ?? [];
-        $read  = $call['method'] === 'GET' && preg_match('#/payments/[^/]+$#', (string) parse_url($call['url'], PHP_URL_PATH)) === 1;
+        $read  = isProvidersRead($call)
+            || ($call['method'] === 'GET' && preg_match('#/payments/[^/]+$#', (string) parse_url($call['url'], PHP_URL_PATH)) === 1);
         $total = $read ? 10 : 30;
 
         if ($call['timeout'] !== $total || ($curl[CURLOPT_CONNECTTIMEOUT] ?? null) !== ($read ? 5 : 10) || ($curl[CURLOPT_TIMEOUT] ?? null) !== $total) {
@@ -469,19 +509,19 @@ section('The pay step: the payment, recorded, and its checkout session');
 
 shop();
 $started  = confirm();
-$creates  = calls('POST', '/v2/apps/' . World::SANDBOX_APP . '/payments');
-$sessions = calls('POST', '/v2/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID . '/checkout-sessions');
+$creates  = calls('POST', '/v1/apps/' . World::SANDBOX_APP . '/payments');
+$sessions = calls('POST', '/v1/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID . '/checkout-sessions');
 $request  = json_decode((string) ($creates[0]['body'] ?? ''), true);
 parse_str((string) parse_url((string) ($request['returnUrl'] ?? ''), PHP_URL_QUERY), $returnQuery);
 $proof = proofOf(ORDER_NUMBER, ORDER_PASS);
 
 check('one payment is made at the active app, with its shop\'s key, and one checkout session of it', count($creates) === 1
     && count($sessions) === 1 && count(World::$httpCalls) === 2
-    && strpos($creates[0]['url'], MERCHANT . '/v2/apps/' . World::SANDBOX_APP . '/payments') === 0
+    && strpos($creates[0]['url'], MERCHANT . '/v1/apps/' . World::SANDBOX_APP . '/payments') === 0
     && ($creates[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY
     && ($sessions[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY);
 check('the buyer is sent to the session\'s link', $started === true && World::$redirect === CHECKOUT_URL);
-check('the payment\'s body is version 2\'s, and nothing beside it', is_array($request)
+check('the payment\'s body is version 1\'s, and nothing beside it', is_array($request)
     && array_keys($request) === ['referenceId', 'amount', 'captureMode', 'customer', 'order', 'returnUrl']
     && ($creates[0]['headers']['Content-Type'] ?? '') === 'application/json');
 check('its reference and its order are the order\'s id, its amount a decimal string in the payment currency, captured at once',
@@ -576,7 +616,7 @@ $conflict = [409, problem(409, 'referenceConflict', 'The reference names another
 shop();
 paymenthood(payment('pending'), $conflict);
 confirm();
-$lookups = calls('GET', '/v2/apps/' . World::SANDBOX_APP . '/payments');
+$lookups = calls('GET', '/v1/apps/' . World::SANDBOX_APP . '/payments');
 check('other input under the reference (409): the payment is read by the reference, and goes on', count($lookups) === 1
     && strpos($lookups[0]['url'], '?referenceId=' . ORDER_ID . '&pageSize=1') !== false
     && World::$redirect === CHECKOUT_URL && (row()['paymenthood_payment_id'] ?? '') === PAYMENT_ID);
@@ -886,18 +926,18 @@ check('the pay step\'s calls (the payment, its checkout session), with the shop\
     count(World::$httpCalls) === 2 && keptFromRedirects() && World::$redirect === CHECKOUT_URL);
 
 shop();
-paymenthood(null, [302, '', ['Location' => 'https://elsewhere.example/v2/payments']]);
+paymenthood(null, [302, '', ['Location' => 'https://elsewhere.example/v1/payments']]);
 $started = confirm();
 check('a payment\'s create answered 302: not followed, the key sent to no other address, the buyer told so as for any refusal',
     $started === false && messages() === $notStarted && World::$redirect === null && keptFromRedirects());
 
 shop(payment('captured'));
 $page = returnPage(buyerQuery());
-check('the return page\'s read of the payment: curl or stream alone, following no redirect', count(World::$httpCalls) === 1
+check('the return page\'s read of the payment: curl or stream alone, following no redirect', count(callsButProviders()) === 1
     && keptFromRedirects() && World::$orders[ORDER_ID]->order_status === 'C');
 
 shop(payment('captured'));
-paymenthood(payment('captured'), null, null, [302, '', ['Location' => 'https://elsewhere.example/v2/payments/' . PAYMENT_ID]]);
+paymenthood(payment('captured'), null, null, [302, '', ['Location' => 'https://elsewhere.example/v1/payments/' . PAYMENT_ID]]);
 $page = returnPage(buyerQuery());
 check('a read answered 302: not followed, and taken as a read that tells nothing, the order left as it is', keptFromRedirects()
     && World::$orders[ORDER_ID]->order_status === 'P' && World::$statusUpdates === []);
@@ -913,9 +953,9 @@ section('The return page');
 
 shop(payment('captured'));
 $page  = returnPage(buyerQuery());
-$reads = calls('GET', '/v2/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID);
+$reads = calls('GET', '/v1/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID);
 check('with its proof: the order\'s bound payment is read by its id, at its app, with its key, with no lock held, then applied under a short lock',
-    $page['taken'] === true && World::$orders[ORDER_ID]->order_status === 'C' && count(World::$httpCalls) === 1 && count($reads) === 1
+    $page['taken'] === true && World::$orders[ORDER_ID]->order_status === 'C' && count(callsButProviders()) === 1 && count($reads) === 1
     && ($reads[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY && $reads[0]['locked'] === false
     && World::$locks === [ORDER_ID] && World::$transactions === ['start', 'commit'] && timedOut());
 check('and what it applied is on the order\'s payment row: the state decided and the read\'s revision', (row()['paymenthood_payment_state'] ?? '') === 'paid'
@@ -1066,7 +1106,7 @@ shop(payment('captured'), false);
 World::recordPayment(ORDER_ID, PAYMENT_ID, World::LIVE_APP);
 returnPage(buyerQuery());
 check('a live payment does, in sandbox mode too, read with the live app\'s key', World::$orders[ORDER_ID]->order_status === 'C'
-    && (calls('GET', '/v2/apps/' . World::LIVE_APP . '/payments/' . PAYMENT_ID)[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::LIVE_KEY);
+    && (calls('GET', '/v1/apps/' . World::LIVE_APP . '/payments/' . PAYMENT_ID)[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::LIVE_KEY);
 
 shop(payment('captured'));
 World::$orders[ORDER_ID]->virtuemart_paymentmethod_id = World::OTHER_METHOD;
@@ -1133,12 +1173,15 @@ section('The events');
 
 const WEBHOOK_ID = 'msg_2Lh8cP1aZ7qR4vT9wX0yB3dF';
 
-/** An event of $app about $paymentId, as Paymenthood posts it: a CloudEvent in JSON, with $fields in place of its own. */
+/**
+ * An event of $app about $paymentId, as Paymenthood posts it: a CloudEvent in JSON, its source /apps/{appId} as the merchant
+ * API version 1 writes it, with $fields in place of its own.
+ */
 function event(string $type = 'payment.updated', string $app = World::SANDBOX_APP, ?string $paymentId = PAYMENT_ID, array $fields = []): string
 {
     $data = $type === 'test' ? ['shopId' => World::SANDBOX_SHOP] : ['paymentId' => $paymentId, 'revision' => '639010134724410000'];
 
-    return json(array_filter($fields + ['specversion' => '1.0', 'id' => '5f0c7f6e-2a8e-4c86-9a8c-0f1d4a0c2f11', 'source' => '/v2/apps/' . $app,
+    return json(array_filter($fields + ['specversion' => '1.0', 'id' => '5f0c7f6e-2a8e-4c86-9a8c-0f1d4a0c2f11', 'source' => '/apps/' . $app,
         'type' => $type, 'subject' => 'payments/' . $paymentId, 'time' => '2026-12-02T09:31:12.4410000Z',
         'datacontenttype' => 'application/json', 'data' => array_filter($data, static function ($value): bool { return $value !== null; })],
         static function ($value): bool { return $value !== null; }));
@@ -1236,22 +1279,97 @@ function answered(array $answer, int $status, string $error): bool
 
 shop(payment('captured'));
 $answer = sandboxEvent();
-$reads  = calls('GET', '/v2/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID);
+$reads  = calls('GET', '/v1/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID);
 check('signed with its app\'s secret, with its app\'s token: taken, and the order is confirmed', $answer[0] === 200
     && $answer[1] === '{"received":true}' && World::$orders[ORDER_ID]->order_status === 'C' && lines('event.signature') === []);
-check('the payment is read back once, by its id, with its app\'s key and the short timeout, with no lock held, and nothing else is asked',
-    count($reads) === 1 && count(World::$httpCalls) === 1 && $reads[0]['locked'] === false
+$providerReads = array_values(array_filter(World::$httpCalls, 'isProvidersRead'));
+check('the payment is read back once, by its id, with its app\'s key and the short timeout, with no lock held, and nothing else is asked but the providers\' names',
+    count($reads) === 1 && count(callsButProviders()) === 1 && $reads[0]['locked'] === false
     && ($reads[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY && timedOut());
+check('the providers\' names read once, after the payment and before the lock, with no key and the short timeout, and kept an hour',
+    count($providerReads) === 1 && $providerReads[0]['locked'] === false && !isset($providerReads[0]['headers']['Authorization'])
+    && array_search($providerReads[0], World::$httpCalls, true) > array_search($reads[0], World::$httpCalls, true)
+    && (World::$cacheLifetimes['plg_vmpayment_paymenthood'] ?? null) === 60
+    && json_decode((string) (World::$cache['plg_vmpayment_paymenthood']['providers'] ?? ''), true) === PROVIDERS);
 check('the connection is read once, the one the event was authenticated with', World::$connectionReads === 1);
 check('the order is changed under its row\'s lock, and the buyer told once', World::$locks === [ORDER_ID]
     && World::$transactions === ['start', 'commit'] && count(World::$statusUpdates) === 1 && World::$statusUpdates[0][3] === 1);
-check('the order\'s comment names the gateway, its transaction id and the payment', strpos(World::$statusUpdates[0][2] ?? '', 'State: paid.') !== false
-    && strpos(World::$statusUpdates[0][2], 'Gateway: Stripe.') !== false && strpos(World::$statusUpdates[0][2], 'TxID: pi_3Q8xTx2eZvKYlo2C.') !== false
-    && strpos(World::$statusUpdates[0][2], 'PaymentID: ' . PAYMENT_ID . '.') !== false);
-check('the order\'s payment row keeps the state and the revision applied, the gateway\'s transaction id and the payment',
+check('the order\'s comment names the provider by its name, its transaction id and the payment', strpos(World::$statusUpdates[0][2] ?? '', 'State: paid.') !== false
+    && strpos(World::$statusUpdates[0][2], 'Provider: Stripe.') !== false && strpos(World::$statusUpdates[0][2], 'TxID: pi_3Q8xTx2eZvKYlo2C.') !== false
+    && strpos(World::$statusUpdates[0][2], 'PaymentID: ' . PAYMENT_ID . '.') !== false && strpos(World::$statusUpdates[0][2], 'Gateway') === false);
+check('the order\'s payment row keeps the state and the revision applied, the provider\'s transaction id and the payment',
     (row()['paymenthood_payment_state'] ?? '') === 'paid' && (row()['paymenthood_revision'] ?? '') === '639010134724410000'
     && (row()['paymenthood_transaction_id'] ?? '') === 'pi_3Q8xTx2eZvKYlo2C'
     && json_decode((string) (row()['paymenthood_fullresponse'] ?? ''), true) === payment('captured'));
+
+World::$orders[OTHER_ID]->order_status = 'P';
+World::recordPayment(OTHER_ID, 'OTHERPAYMENT0001', World::SANDBOX_APP, '', 99.0);
+paymenthood(payment('captured', ['paymentId' => 'OTHERPAYMENT0001', 'referenceId' => (string) OTHER_ID,
+    'amount' => ['value' => '99.00', 'currency' => 'EUR'], 'capturedAmount' => ['value' => '99.00', 'currency' => 'EUR']]), null, null, null,
+    null, [503, '']);
+$body   = event('payment.updated', World::SANDBOX_APP, 'OTHERPAYMENT0001');
+$answer = eventTo($body, signed($body, World::SANDBOX_SIGNING_SECRET));
+check('the next order\'s event within the hour: the providers\' names as kept, nothing asked of the list', $answer[0] === 200
+    && World::$orders[OTHER_ID]->order_status === 'C' && array_filter(World::$httpCalls, 'isProvidersRead') === []
+    && strpos(World::$statusUpdates[0][2] ?? '', 'Provider: Stripe.') !== false);
+
+foreach ([
+    'can\'t be read (503)'            => [[503, ''], false],
+    'is no list PaymentHood answered' => [[200, '"none"'], false],
+    'names other providers alone'     => [[200, json([PROVIDERS[0]])], true],
+] as $what => [$list, $kept]) {
+    shop(payment('captured'));
+    paymenthood(payment('captured'), null, null, null, null, $list);
+    $answer = sandboxEvent();
+    check("the list of providers $what: the order confirmed all the same, its comment naming the provider by its word",
+        $answer[0] === 200 && World::$orders[ORDER_ID]->order_status === 'C' && strpos(World::$statusUpdates[0][2] ?? '', 'Provider: stripe.') !== false
+        && isset(World::$cache['plg_vmpayment_paymenthood']['providers']) === $kept);
+}
+
+// A read that failed is kept a minute: the next event, a request of its own, does not ask again meanwhile.
+shop(payment('captured'));
+paymenthood(payment('captured'), null, null, null, null, [503, '']);
+sandboxEvent();
+$failedReads = count(array_filter(World::$httpCalls, 'isProvidersRead'));
+World::recordPayment(OTHER_ID, 'OTHERPAYMENT0001', World::SANDBOX_APP, '', 99.0);
+$other = payment('captured', ['paymentId' => 'OTHERPAYMENT0001', 'referenceId' => (string) OTHER_ID,
+    'amount' => ['value' => '99.00', 'currency' => 'EUR'], 'capturedAmount' => ['value' => '99.00', 'currency' => 'EUR']]);
+paymenthood($other, null, null, null, null, [200, json(PROVIDERS)]);
+$body   = event('payment.updated', World::SANDBOX_APP, 'OTHERPAYMENT0001');
+$answer = eventTo($body, signed($body, World::SANDBOX_SIGNING_SECRET));
+check('a read of the providers that failed is kept a minute: the next order\'s event asks nothing of the list, its comment naming the provider by its word',
+    $failedReads === 1 && $answer[0] === 200 && World::$orders[OTHER_ID]->order_status === 'C'
+    && array_filter(World::$httpCalls, 'isProvidersRead') === [] && strpos(World::$statusUpdates[0][2] ?? '', 'Provider: stripe.') !== false);
+
+$failed       = json_decode((string) (World::$cache['plg_vmpayment_paymenthood']['providers_failed'] ?? ''), true);
+$failed['at'] = time() - 61;
+World::$cache['plg_vmpayment_paymenthood']['providers_failed'] = (string) json_encode($failed);
+World::$orders[OTHER_ID]->order_status = 'P';
+World::$pluginRows = array_filter(World::$pluginRows, static function (array $row): bool { return (int) $row['virtuemart_order_id'] !== OTHER_ID; });
+World::recordPayment(OTHER_ID, 'OTHERPAYMENT0001', World::SANDBOX_APP, '', 99.0);
+$answer = eventTo($body, signed($body, World::SANDBOX_SIGNING_SECRET));
+check('a minute later, read again: the comment names the provider by its name', $answer[0] === 200
+    && count(array_filter(World::$httpCalls, 'isProvidersRead')) === 1 && strpos(World::$statusUpdates[0][2] ?? '', 'Provider: Stripe.') !== false);
+
+shop(payment('captured', ['provider' => ['type' => 'tapAed', 'transactionId' => 'chg_TS01']]));
+sandboxEvent();
+check('a name with brackets as the provider writes it ("Tap (AED)")', strpos(World::$statusUpdates[0][2] ?? '', 'Provider: Tap (AED).') !== false);
+
+shop(payment('captured', ['provider' => ['type' => 'stripe', 'transactionId' => 'pi_1']]));
+paymenthood(payment('captured', ['provider' => ['type' => 'stripe', 'transactionId' => 'pi_1']]), null, null, null, null,
+    [200, json([['type' => 'stripe', 'name' => 'St<b>ripe</b>"', 'logo' => 'https://checkout.paymenthood.com/api/provider-logos/stripe.webp']])]);
+sandboxEvent();
+check('a name of any other character keeps none of them: no markup reaches the order\'s history',
+    strpos(World::$statusUpdates[0][2] ?? '', 'Provider: Stbripeb.') !== false && strpos(World::$statusUpdates[0][2] ?? '', '<') === false);
+
+shop(payment('pending'));
+sandboxEvent();
+check('a payment whose read changes no status (pending) asks nothing of the list', array_filter(World::$httpCalls, 'isProvidersRead') === []);
+
+shop(payment('captured', ['provider' => null]));
+sandboxEvent();
+check('nor one that names no provider: its comment names none', World::$orders[ORDER_ID]->order_status === 'C'
+    && array_filter(World::$httpCalls, 'isProvidersRead') === [] && strpos(World::$statusUpdates[0][2] ?? '', 'Provider:') === false);
 
 shop(payment('captured'));
 sandboxEvent();
@@ -1263,7 +1381,7 @@ shop(payment('captured'), false);
 World::recordPayment(ORDER_ID, PAYMENT_ID, World::LIVE_APP);
 $body   = event('payment.updated', World::LIVE_APP);
 $answer = eventTo($body, signed($body, World::LIVE_SIGNING_SECRET), World::LIVE_WEBHOOK_TOKEN);
-$reads  = calls('GET', '/v2/apps/' . World::LIVE_APP . '/payments/' . PAYMENT_ID);
+$reads  = calls('GET', '/v1/apps/' . World::LIVE_APP . '/payments/' . PAYMENT_ID);
 check('in sandbox mode, the live app\'s event is taken with the live app\'s key: its app is the one it names, not the mode',
     $answer[0] === 200 && count($reads) === 1 && ($reads[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::LIVE_KEY
     && World::$orders[ORDER_ID]->order_status === 'C');
@@ -1276,7 +1394,7 @@ World::$row->custom_data      = json_encode($connection);
 World::recordPayment(ORDER_ID, PAYMENT_ID, 'sameapp');
 $body   = event('payment.updated', 'sameapp');
 $answer = eventTo($body, signed($body, World::SANDBOX_SIGNING_SECRET));
-$reads  = calls('GET', '/v2/apps/sameapp/payments/' . PAYMENT_ID);
+$reads  = calls('GET', '/v1/apps/sameapp/payments/' . PAYMENT_ID);
 check('the credentials are those of the app whose token matched, by its kind, even where both apps carry one id', $answer[0] === 200
     && count($reads) === 1 && ($reads[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY
     && World::$orders[ORDER_ID]->order_status === 'C');
@@ -1297,6 +1415,31 @@ $body   = event('payment.updated', World::SANDBOX_APP);
 $answer = eventTo($body, signed($body, World::LIVE_SIGNING_SECRET), World::LIVE_WEBHOOK_TOKEN);
 check('the live app\'s token and signature on an event whose source is the sandbox app: refused, nothing asked', answered($answer, 400, 'another_app')
     && World::$httpCalls === []);
+
+shop(payment('captured'));
+$body   = event('payment.updated', World::SANDBOX_APP, PAYMENT_ID, ['source' => '/v2/apps/' . World::SANDBOX_APP]);
+$answer = eventTo($body, signed($body, World::SANDBOX_SIGNING_SECRET));
+check('an event whose source is /v2/apps/{appId}, as one made before version 1 is sent again: taken, the order confirmed',
+    $answer[0] === 200 && World::$orders[ORDER_ID]->order_status === 'C');
+
+shop(payment('captured'), false);
+World::recordPayment(ORDER_ID, PAYMENT_ID, World::LIVE_APP);
+$body   = event('payment.updated', World::LIVE_APP, PAYMENT_ID, ['source' => '/v2/apps/' . World::LIVE_APP]);
+$answer = eventTo($body, signed($body, World::LIVE_SIGNING_SECRET), World::LIVE_WEBHOOK_TOKEN);
+check('and the live app\'s of /v2/apps/{its id}', $answer[0] === 200 && World::$orders[ORDER_ID]->order_status === 'C');
+
+foreach ([
+    'of the other app (/v2/apps/{the live app})'   => '/v2/apps/' . World::LIVE_APP,
+    'of a version it never had (/v1/apps/{appId})' => '/v1/apps/' . World::SANDBOX_APP,
+    'below the app (/apps/{appId}/payments)'       => '/apps/' . World::SANDBOX_APP . '/payments',
+    'of the app\'s id alone'                       => World::SANDBOX_APP,
+    'in capitals (/APPS/{appId})'                  => '/APPS/' . World::SANDBOX_APP,
+] as $what => $source) {
+    shop(payment('captured'));
+    $body   = event('payment.updated', World::SANDBOX_APP, PAYMENT_ID, ['source' => $source]);
+    $answer = eventTo($body, signed($body, World::SANDBOX_SIGNING_SECRET));
+    check("a source $what: refused (400), nothing asked", answered($answer, 400, 'another_app') && World::$httpCalls === []);
+}
 
 shop(payment('captured'));
 $body   = event();
@@ -1817,7 +1960,7 @@ function readAgain(array $payment, array $fields = []): array
 /** The comment of a status change by an event: the state decided, then what the payment tells ($told). */
 function changeComment(string $state, string $told): string
 {
-    return "Status changed by PaymentHood Event. State: {$state}.{$told} Gateway: Stripe. TxID: pi_3Q8xTx2eZvKYlo2C. PaymentID: " . PAYMENT_ID . '.';
+    return "Status changed by PaymentHood Event. State: {$state}.{$told} Provider: Stripe. TxID: pi_3Q8xTx2eZvKYlo2C. PaymentID: " . PAYMENT_ID . '.';
 }
 
 $opened = ['dispute' => ['status' => 'open', 'reason' => 'fraudulent'], 'readyForFulfillment' => false];
@@ -2003,7 +2146,7 @@ function sentFor(string $currency, float $total, ?array $create = null): ?array
     World::$orders[ORDER_ID]->order_total = $total;
     paymenthood(null, $create);
     confirm();
-    $creates = calls('POST', '/v2/apps/' . World::SANDBOX_APP . '/payments');
+    $creates = calls('POST', '/v1/apps/' . World::SANDBOX_APP . '/payments');
 
     return json_decode((string) ($creates[0]['body'] ?? ''), true)['amount'] ?? null;
 }
@@ -2037,7 +2180,7 @@ World::$methods[World::METHOD_ID] = World::method(['payment_currency' => 72]);
 World::$orders[ORDER_ID]->payment_currency_id = 72;
 paymenthood(null, [201, json(payment('created', ['amount' => ['value' => '2005', 'currency' => 'JPY']]))]);
 confirm();
-$creates = calls('POST', '/v2/apps/' . World::SANDBOX_APP . '/payments');
+$creates = calls('POST', '/v1/apps/' . World::SANDBOX_APP . '/payments');
 check('a euro shop\'s order paid in yen: VirtueMart\'s conversion (2004.63) rounded to whole yen, "2005" JPY, as the buyer is shown it',
     (json_decode((string) ($creates[0]['body'] ?? ''), true)['amount'] ?? null) === ['value' => '2005', 'currency' => 'JPY']
     && World::$redirect === CHECKOUT_URL);
@@ -2068,7 +2211,7 @@ shop($yen('captured', ['capturedAmount' => ['value' => '1234.00', 'currency' => 
 World::recordPayment(ORDER_ID, PAYMENT_ID, World::SANDBOX_APP);
 World::$orders[ORDER_ID]->order_total = 1234.0;
 sandboxEvent();
-check('a yen amount written with decimals ("1234.00") is not version 2\'s money of JPY: nothing confirmed',
+check('a yen amount written with decimals ("1234.00") is not the merchant API\'s money of JPY: nothing confirmed',
     World::$orders[ORDER_ID]->order_status === 'P' && logged('the payment has no captured amount'));
 
 check('a yen refund of a part is noted in whole yen, beside the capture in whole yen', stateAfter($yen('captured', ['refundedAmount' => ['value' => '500', 'currency' => 'JPY'],
@@ -2103,14 +2246,14 @@ check('a payment of the live app opens at the live app, in sandbox mode too', st
 
 shop(payment('captured'), false);
 $card    = orderCard();
-$lookups = calls('GET', '/v2/apps/' . World::SANDBOX_APP . '/payments');
+$lookups = calls('GET', '/v1/apps/' . World::SANDBOX_APP . '/payments');
 check('an order with no payment recorded: its payment is read by its reference, at the active app', count($lookups) === 1
     && strpos($lookups[0]['url'], '?referenceId=' . ORDER_ID . '&pageSize=1') !== false
     && strpos($card, 'href="https://console.paymenthood.com/apps/' . World::SANDBOX_APP . '/payments/' . PAYMENT_ID . '"') !== false);
 
 shop(payment('captured'));
 World::$row->custom_data = json_encode(World::connection(false));
-check('a shop not connected to version 2 shows no card, and asks nothing', orderCard() === '' && World::$httpCalls === []);
+check('a shop connected before 2.2.0, with no shop\'s key, shows no card, and asks nothing', orderCard() === '' && World::$httpCalls === []);
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('The checkout list');
@@ -2127,12 +2270,14 @@ function offered(): bool
 
 shop();
 $offered  = offered();
-$profiles = calls('GET', '/v2/apps/' . World::SANDBOX_APP . '/payment-profiles');
-$methods  = calls('GET', '/apps/' . World::SANDBOX_APP . '/payment-profiles/payment-checkout-methods');
-check('a connected shop with a gateway for the payment currency offers the method', $offered && count($profiles) === 1
-    && strpos($profiles[0]['url'], '?currency=EUR') !== false && ($profiles[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY);
-check('its icons come from the console\'s anonymous list: no key is sent there', count($methods) === 1
-    && strpos($methods[0]['url'], 'https://console-api.paymenthood.com/api/apps/') === 0 && !isset($methods[0]['headers']['Authorization']));
+$gateways = calls('GET', '/v1/apps/' . World::SANDBOX_APP . '/gateways');
+check('a connected shop with a gateway for the payment currency offers the method: its app\'s gateways read once, with its key',
+    $offered && count($gateways) === 1 && count(World::$httpCalls) === 1
+    && $gateways[0]['url'] === MERCHANT . '/v1/apps/' . World::SANDBOX_APP . '/gateways?currency=EUR'
+    && ($gateways[0]['headers']['Authorization'] ?? '') === 'Bearer ' . World::SANDBOX_KEY);
+check('its icons come from the same list: nothing is asked of the console API', array_filter(World::$httpCalls, static function (array $call): bool {
+    return strpos($call['url'], MERCHANT . '/') !== 0;
+}) === []);
 
 shop();
 paymenthood(null, null, null, null, [200, '[]']);
@@ -2141,6 +2286,27 @@ check('with no gateway for the currency it does not', !offered() && logged('no g
 shop();
 paymenthood(null, null, null, null, [503, '']);
 check('nor where the gateways cannot be read', !offered() && logged('the gateways of the app could not be read'));
+
+shop();
+paymenthood(null, null, null, null, [200, json(gateway())]);
+check('nor where they are answered as one object, no list', !offered() && logged('the gateways of the app could not be read'));
+
+shop();
+paymenthood(null, null, null, null, [400, problem(400, 'appInactive', 'The app takes no payments: its project is unpaid or closed.')]);
+check('nor where the app takes no payments (its project unpaid or closed), its gateways refused as appInactive: the log says it is inactive, as a payment\'s start does',
+    !offered() && logged('Checkout: the method is not offered - the sandbox app is inactive (its project is unpaid or closed)')
+    && !logged('could not be read') && levelOf('the sandbox app is inactive') === \Joomla\CMS\Log\Log::WARNING);
+
+shop();
+shopFunctions::$codes             = [72 => 'JPY'];
+FakeVendorModel::$accepted        = '47,72';
+World::$methods[World::OTHER_METHOD] = World::method(['virtuemart_paymentmethod_id' => World::OTHER_METHOD, 'payment_currency' => 72]);
+paymenthood(null, null, null, null, [400, problem(400, 'appInactive')]);
+World::request(['option' => 'com_virtuemart', 'view' => 'cart']);
+$html = [];
+plugin()->plgVmDisplayListFEPayment(VirtueMartCart::getCart(), 0, $html);
+check('an app found inactive is so for the rest of the request: a method of another currency asks nothing more, nor is offered',
+    $html === [] && count(calls('GET', '/gateways')) === 1);
 
 shop();
 World::$row->custom_data = '';
@@ -2161,29 +2327,11 @@ World::$tableColumns = array_diff_key(World::TABLE_COLUMNS, ['paymenthood_revisi
 check('nor while the plugin\'s table lacks a column a payment is bound with, and the log names it', !offered() && World::$httpCalls === []
     && logged('lacks the columns paymenthood_revision'));
 
-/**
- * The method's line in the cart's list where the console lists the app's card and two providers' pages, and version 2's
- * list of the gateways that take the order's currency is $gateways.
- */
+/** The method's line in the cart's list where the app's gateways that take the order's currency are $gateways. */
 function listedWith(array $gateways): string
 {
     shop();
     paymenthood(null, null, null, null, [200, json($gateways)]);
-    $inner = World::$http;
-
-    World::$http = static function (string $method, string $url, ?string $body = null, array $headers = []) use ($inner): array {
-        if (substr((string) parse_url($url, PHP_URL_PATH), -strlen('/payment-checkout-methods')) === '/payment-checkout-methods') {
-            $provider = static function (string $name): array {
-                return ['paymentProfile' => ['paymentProfileId' => 12, 'paymentProvider' => ['provider' => $name,
-                    'iconUri1' => 'https://cdn.paymenthood.com/icons/' . strtolower($name) . '.svg']]];
-            };
-
-            return [200, json([['checkoutMethod' => 'CreditCard', 'paymentCheckoutMethodItems' => []],
-                ['checkoutMethod' => 'ProviderHostedPage', 'paymentCheckoutMethodItems' => [$provider('PayPal'), $provider('Stripe')]]])];
-        }
-
-        return $inner($method, $url, $body, $headers);
-    };
 
     World::request(['option' => 'com_virtuemart', 'view' => 'cart']);
     $html = [];
@@ -2192,54 +2340,114 @@ function listedWith(array $gateways): string
     return $html[0] ?? '';
 }
 
-$gateway = static function (string $provider, ?string $methodType): array {
-    return ['profileId' => '7', 'name' => $provider, 'providerType' => $provider, 'currency' => 'EUR', 'paymentMethodType' => $methodType,
-        'canSaveMethods' => false];
-};
+const CARD_TILE = '<span class="ph-pm-cc" title="Credit/Debit Card">';
 
-$html = listedWith([$gateway('Stripe', 'CreditCard')]);
-check('the icons are those of the gateways that take the order\'s currency: Stripe\'s and the card, never PayPal\'s', strpos($html, 'alt="Stripe"') !== false
-    && strpos($html, 'class="ph-pm-cc"') !== false && strpos($html, 'alt="PayPal"') === false);
+$html = listedWith([gateway('stripe', 'Stripe', ['card'])]);
+check('a gateway that takes the checkout page\'s card form: the card, and no provider\'s logo', strpos($html, CARD_TILE) !== false
+    && strpos($html, 'class="ph-pm-ico"') === false && strpos($html, 'ph-pm-name') === false);
 
-$html = listedWith([$gateway('PayPal', null)]);
-check('PayPal\'s alone where its gateway alone takes it, and no card', strpos($html, 'alt="PayPal"') !== false && strpos($html, 'alt="Stripe"') === false
-    && strpos($html, 'class="ph-pm-cc"') === false);
+$html = listedWith([gateway('payPal', 'PayPal', ['providerPage'])]);
+check('one that takes its provider\'s own page: that provider\'s logo for a light ground, by its name, and no card',
+    strpos($html, '<img src="https://checkout.paymenthood.com/api/provider-logos/paypal.webp" alt="PayPal" title="PayPal" class="ph-pm-ico"') !== false
+    && strpos($html, CARD_TILE) === false);
 
-$html = listedWith([$gateway('Test', null), $gateway('Stripe', 'CreditCard'), $gateway('Stripe', 'CreditCard')]);
-check('a gateway the console shows no icon for is named (the sandbox\'s Test provider), and a provider is drawn once',
+$html = listedWith([gateway('stripe', 'Stripe', ['card', 'providerPage']), gateway('payPal', 'PayPal', ['providerPage'])]);
+check('the card once, then each provider\'s page, in the gateways\' order', strpos($html, CARD_TILE) !== false
+    && substr_count($html, CARD_TILE) === 1 && strpos($html, 'alt="Stripe"') !== false
+    && strpos($html, 'alt="Stripe"') < strpos($html, 'alt="PayPal"') && strpos($html, CARD_TILE) < strpos($html, 'alt="Stripe"'));
+
+$html = listedWith([gateway('test', 'Test', ['providerPage'], ['provider' => ['type' => 'test', 'name' => 'Test', 'logo' => null, 'darkLogo' => null]]),
+    gateway('stripe', 'Stripe', ['providerPage']), gateway('stripe', 'Stripe', ['providerPage'], ['currency' => 'EUR', 'name' => 'Stripe 2'])]);
+check('a provider with no logo is named (the sandbox\'s Test provider), and a provider of two gateways is drawn once',
     strpos($html, '<span class="ph-pm-cc ph-pm-name" title="Test">Test</span>') !== false && substr_count($html, 'alt="Stripe"') === 1);
 
-// ---------------------------------------------------------------------------------------------------------------------
-section('Tokens of version 1 anywhere count as no connection');
+$html = listedWith([gateway('adyen', 'Adyen', ['providerPage'], ['provider' => ['type' => 'adyen', 'name' => 'Adyen', 'logo' => null,
+    'darkLogo' => 'https://checkout.paymenthood.com/api/provider-logos/adyen-dark.webp']])]);
+check('a provider with a logo for a dark ground alone: that one', strpos($html, 'src="https://checkout.paymenthood.com/api/provider-logos/adyen-dark.webp"') !== false);
 
-/** A shop connected by 2.1.0: its tokens are version 1's, which no call is made with. */
-function v1Shop(?array $payment = null): void
+$html = listedWith([gateway('adyen', 'Adyen', ['providerPage'], ['provider' => ['type' => 'adyen', 'name' => 'Ad"yen<', 'logo' => 'javascript:alert(1)',
+    'darkLogo' => 'http://cdn.example/adyen.png']])]);
+check('a logo of no https:// or data:image/ address is never drawn: the provider is named, its name escaped', strpos($html, 'javascript:') === false
+    && strpos($html, 'http://cdn.example') === false && strpos($html, '<span class="ph-pm-cc ph-pm-name" title="Ad&quot;yen&lt;">Ad&quot;yen&lt;</span>') !== false);
+
+const BANK_TILE = '<span class="ph-pm-cc ph-pm-bank" title="Bank account" aria-label="Bank account">';
+
+$html = listedWith([gateway('jpMorganElectronicCheck', 'J.P. Morgan ACH', ['bankAccount']), gateway('stripe', 'Stripe', [])]);
+check('a gateway that takes a bank account typed on the page, beside one the page offers not at all: one "Bank account" row, as the card\'s, no provider\'s tile',
+    strpos($html, 'ph-pay-method') !== false && substr_count($html, BANK_TILE) === 1 && strpos($html, CARD_TILE) === false
+    && strpos($html, 'class="ph-pm-ico"') === false && strpos($html, 'ph-pm-name') === false);
+
+$html = listedWith([gateway('stripe', 'Stripe', ['card', 'providerPage']), gateway('jpMorganElectronicCheck', 'J.P. Morgan ACH', ['bankAccount']),
+    gateway('jpMorganElectronicCheck', 'J.P. Morgan ACH', ['bankAccount'], ['currency' => 'EUR', 'name' => 'ACH 2'])]);
+check('the card, then the bank account once, then each provider\'s page', substr_count($html, CARD_TILE) === 1 && substr_count($html, BANK_TILE) === 1
+    && strpos($html, CARD_TILE) < strpos($html, BANK_TILE) && strpos($html, BANK_TILE) < strpos($html, 'alt="Stripe"')
+    && strpos($html, 'J.P. Morgan') === false);
+
+// Only a gateway the checkout page offers, one with a way to pay through it there, takes the order: with none, the buyer
+// would land on a page with no way to pay.
+$noWay = 'no gateway of the app that takes EUR is offered on PaymentHood\'s checkout page (none has a way to pay there)';
+
+foreach ([
+    'one gateway, which the checkout page offers not at all (no way to pay)' => [[gateway('stripe', 'Stripe', [])], $noWay],
+    'two such gateways'                            => [[gateway('stripe', 'Stripe', []), gateway('payPal', 'PayPal', [])], $noWay],
+    'ways to pay that are no list'                 => [[gateway('stripe', 'Stripe', [], ['waysToPay' => 'card'])], $noWay],
+    'ways to pay that are no words'                => [[gateway('stripe', 'Stripe', [], ['waysToPay' => [null, '', 7, ['card']]])], $noWay],
+    'no gateway at all, but an entry that is none' => [['not a gateway'], 'no gateway of the app takes EUR'],
+] as $what => [$gateways, $why]) {
+    $html = listedWith($gateways);
+    check("$what: the method is not offered, and the log says why", $html === '' && count(calls('GET', '/gateways')) === 1
+        && logged('Checkout: the method is not offered - ' . $why));
+}
+
+$html = listedWith([gateway('stripe', 'Stripe', []), gateway('payPal', 'PayPal', ['providerPage'])]);
+check('one gateway the checkout page offers beside one it does not: offered, with that one\'s logo alone', strpos($html, 'ph-pay-method') !== false
+    && strpos($html, 'alt="PayPal"') !== false && strpos($html, 'alt="Stripe"') === false && !logged('none has a way to pay there'));
+
+$html = listedWith([gateway('newProvider', 'New Provider', ['aWayOfLater'])]);
+check('a way to pay of a kind this version does not draw (one PaymentHood adds later) is one all the same: offered, no tile',
+    strpos($html, 'ph-pay-method') !== false && strpos($html, 'ph-pm-icons') === false);
+
+shop();
+paymenthood(null, null, null, null, [200, json([gateway('stripe', 'Stripe', [])])]);
+World::request(['option' => 'com_virtuemart', 'view' => 'cart']);
+$plugin = plugin();
+$html   = [];
+$plugin->plgVmDisplayListFEPayment(VirtueMartCart::getCart(), 0, $html);
+$plugin->plgVmDisplayListFEPayment(VirtueMartCart::getCart(), 0, $html);
+check('the cart listed twice in a request: the gateways read once, why the method is not offered logged once, and not offered',
+    $html === [] && count(calls('GET', '/gateways')) === 1 && substr_count(implode("\n", World::$logs), 'none has a way to pay there') === 1);
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('Tokens of before 2.2.0 anywhere count as no connection');
+
+/** A shop connected by 2.1.0: its tokens are of the API the plugin used then, which no call is made with. */
+function oldShop(?array $payment = null): void
 {
     shop($payment);
     World::$row->custom_data = json_encode(World::connection(false));
 }
 
-v1Shop();
+oldShop();
 check('the checkout does not offer the method, and nothing is asked', !offered() && World::$httpCalls === []);
 
-v1Shop();
+oldShop();
 $started = confirm();
 check('the pay step starts nothing, makes no call, and says the plugin is not configured', $started === false && nothingDone()
     && messages() === 'info:' . World::text('VMPAYMENT_PAYMENTHOOD_NOT_CONFIGURED'));
 
-v1Shop(payment('captured'));
+oldShop(payment('captured'));
 $page = returnPage(buyerQuery());
 check('the return page makes no call: the card is pending, the order as it was', $page['taken'] === true && World::$httpCalls === []
     && strpos($page['html'], 'Payment Pending') !== false && World::$orders[ORDER_ID]->order_status === 'P');
 
-v1Shop(payment('captured'));
+oldShop(payment('captured'));
 $answer = sandboxEvent();
 check('an event is refused, and no call is made with a token', refusedUntouched($answer, 'event.auth') && World::$httpCalls === []
     && logged('connected by an earlier version'));
 
 shop(payment('captured'));
-World::$row->params = json_encode(['sandbox' => '1', 'project_id' => World::PROJECT_ID, 'live_token' => 'old.v1.token']);
-check('a version 1 token left among the params of a version up to 2.0.13, beside a connection: no method offered', !offered()
+World::$row->params = json_encode(['sandbox' => '1', 'project_id' => World::PROJECT_ID, 'live_token' => 'old.params.token']);
+check('an old token left among the params of a version up to 2.0.13, beside a connection: no method offered', !offered()
     && World::$httpCalls === []);
 $answer = sandboxEvent();
 check('and no event taken', refusedUntouched($answer, 'event.auth'));
@@ -2341,7 +2549,7 @@ check('a payment that carried the buyer\'s proof is kept without it', (row()['pa
     && strpos((string) (row()['paymenthood_fullresponse'] ?? ''), BuyerLinkProof::PARAM . '=[removed]') !== false);
 
 foreach ([World::LIVE_SIGNING_SECRET, World::SANDBOX_SIGNING_SECRET, World::LIVE_WEBHOOK_TOKEN, World::SANDBOX_WEBHOOK_TOKEN, World::LIVE_KEY,
-    World::SANDBOX_KEY, World::LIVE_V1_TOKEN, World::SANDBOX_V1_TOKEN, World::SITE_SECRET, ORDER_PASS, OTHER_PASS, CHECKOUT_URL, event(),
+    World::SANDBOX_KEY, World::LIVE_OLD_TOKEN, World::SANDBOX_OLD_TOKEN, World::SITE_SECRET, ORDER_PASS, OTHER_PASS, CHECKOUT_URL, event(),
     $ipn] as $value) {
     secret($value);
     secret(substr($value, 0, 6) === 'whsec_' ? substr($value, 6) : $value);

@@ -6,14 +6,14 @@
  * VirtueMart -> Shop -> Payment Methods and handles the hosted-redirect
  * checkout flow.
  *
- * Every call goes to PaymentHood's merchant API version 2
- * (https://www.paymenthood.com/developer/v2/), with the key of the active
+ * Every call goes to PaymentHood's merchant API version 1
+ * (https://www.paymenthood.com/developer/v1/), with the key of the active
  * app's shop (Service\ApiClient). A shop connected before 2.2.0 holds tokens
- * of version 1, which no call is made with: it counts as not connected until
- * an admin connects it again.
+ * of the API the plugin used then, which no call is made with: it counts as
+ * not connected until an admin connects it again.
  *
  * Redirect approach (plgVmConfirmedOrder):
- *   The order's payment is made (POST /v2/apps/{appId}/payments, the order id
+ *   The order's payment is made (POST /v1/apps/{appId}/payments, the order id
  *   as its reference) and, once its reference, its status and its amount are
  *   the order's, bound to the order under a short lock of the order's row: a
  *   row of the plugin table with its id and its app, on an order of this
@@ -61,6 +61,7 @@ use Joomla\CMS\Uri\Uri;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ApiClient;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectionStore;
 use PaymentHood\Plugin\Payment\Paymenthood\Service\ConnectService;
+use PaymentHood\Plugin\Payment\Paymenthood\Service\ProviderList;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AdminTheme;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\AssetVersion;
 use PaymentHood\Plugin\Payment\Paymenthood\Helper\BuyerLinkProof;
@@ -80,14 +81,17 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /** @var array|null The plugin's settings and connection, as read once per request (ConnectionStore::read()) */
     private $settings = null;
 
-    /** @var array<string, array> Per-request cache: the active app's gateways that take a currency (version 2's list) */
+    /** @var array<string, array> Per-request cache: the active app's gateways that take a currency (GET /v1/apps/{appId}/gateways) */
     private $currencyCache = [];
 
     /** @var array|null|false Per request: the plugin table's missing columns (Helper\PaymentTable), false before asked */
     private $missingColumns = false;
 
-    /** @var array|null Per-request cache of the checkout-methods API response */
-    private $checkoutMethodsCache = null;
+    /** @var array|null Per request: PaymentHood's list of providers (Service\ProviderList), null before asked */
+    private $providers = null;
+
+    /** @var bool Per request: whether the active app's gateways were refused as the app's, inactive (appInactive) */
+    private $appInactive = false;
 
     /** @var bool Whether renderPluginName should append the provider icon strip */
     private $renderProviderIcons = false;
@@ -362,103 +366,81 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Build the provider icon strip from the checkout-methods API response.
-     *
-     * Rules (per INTEGRATION_GUIDE §8.6 / §8.4):
-     *   - "CreditCard"          → render a single generic credit-card SVG tile.
-     *   - "ProviderHostedPage"  → render one <img> per provider (Stripe, PayPal, …)
-     *                             using iconUri1 (colour) or iconUri2 (mono) fallback.
+     * The provider icon strip of the gateways that take the order's currency ($gateways, gatewaysFor()'s), as each says a
+     * payer pays through it on PaymentHood's checkout page (its waysToPay):
+     *   - "card"          → one generic credit-card SVG tile, where any of them takes the page's card form.
+     *   - "bankAccount"   → one generic bank SVG tile, "Bank account", where any of them takes a bank account typed on the
+     *                       page, as the card's: no provider's tile for it.
+     *   - "providerPage"  → one tile per provider whose gateway takes the provider's own page: its logo (logo, for the
+     *                       tile's white ground, else darkLogo), or its name where it has none (the sandbox's Test provider).
+     * A way of any other kind (one PaymentHood adds later) draws no tile.
      *
      * SVG icons are served by Azure Blob Storage which can return the wrong MIME
      * type (application/octet-stream); a tiny one-time JS helper re-wraps them as
      * image/svg+xml blobs so the <img> tags render. Icons are non-critical: any
      * failure renders nothing rather than blocking checkout.
-     *
-     * The console's list is the app's, of any currency: a tile is shown only where
-     * version 2's list of the gateways that take the order's currency ($gateways)
-     * allows it, a provider's by its provider type, the card's where one of them
-     * takes cards (paymentMethodType CreditCard).
      */
     private function renderCheckoutMethodIcons(array $gateways): string
     {
-        $methods = $this->getCheckoutMethods();
-        if (empty($methods) || $gateways === []) {
-            return '';
-        }
-
-        $providers = [];
         $cards     = false;
+        $banks     = false;
+        $providers = [];
+
         foreach ($gateways as $gateway) {
-            if (is_string($gateway['providerType'] ?? null) && $gateway['providerType'] !== '') {
-                $providers[strtolower($gateway['providerType'])] = true;
+            $ways     = self::waysToPay($gateway);
+            $provider = is_array($gateway['provider'] ?? null) ? $gateway['provider'] : [];
+            $type     = is_string($provider['type'] ?? null) ? $provider['type'] : '';
+            $cards    = $cards || in_array('card', $ways, true);
+            $banks    = $banks || in_array('bankAccount', $ways, true);
+
+            // A provider is drawn once, by the first of its gateways that takes its own page.
+            if ($type !== '' && !isset($providers[$type]) && in_array('providerPage', $ways, true)) {
+                $providers[$type] = $provider;
             }
-            $cards = $cards || (is_string($gateway['paymentMethodType'] ?? null) && strcasecmp($gateway['paymentMethodType'], 'CreditCard') === 0);
         }
 
         $tiles = '';
-        $drawn = [];
-        foreach ($methods as $group) {
-            if (!is_array($group)) {
-                continue;
-            }
-            $checkoutMethod = (string) ($group['checkoutMethod'] ?? '');
-            $items          = $group['paymentCheckoutMethodItems'] ?? [];
 
-            if ($checkoutMethod === 'CreditCard' && $cards) {
-                $tiles .= '<span class="ph-pm-cc" title="Credit/Debit Card">'
-                    . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="18"'
-                    . ' fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
-                    . '<rect x="1" y="4" width="22" height="16" rx="2" ry="2"/>'
-                    . '<line x1="1" y1="10" x2="23" y2="10"/>'
-                    . '<line x1="5" y1="15" x2="9" y2="15"/>'
-                    . '</svg></span>';
-            } elseif ($checkoutMethod === 'ProviderHostedPage' && is_array($items)) {
-                foreach ($items as $item) {
-                    $provider = $item['paymentProfile']['paymentProvider'] ?? null;
-                    if (!is_array($provider)) {
-                        continue;
-                    }
-                    $name    = (string) ($provider['provider'] ?? '');
-                    // the coloured icon, else the light one where the coloured is missing, empty or refused below
-                    $iconUrl = '';
-                    foreach ([$provider['iconUri1'] ?? null, $provider['iconUri2'] ?? null] as $candidate) {
-                        if (is_string($candidate) && (strpos($candidate, 'https://') === 0 || strpos($candidate, 'data:image/') === 0)) {
-                            $iconUrl = $candidate;
-                            break;
-                        }
-                    }
-
-                    // A provider none of whose gateways takes the order's currency is not shown, nor one shown already.
-                    if (!isset($providers[strtolower($name)]) || isset($drawn[strtolower($name)])) {
-                        continue;
-                    }
-
-                    // XSS guard: only allow https:// or data:image/ icon URLs.
-                    if ($iconUrl === ''
-                        || (strpos($iconUrl, 'https://') !== 0 && strpos($iconUrl, 'data:image/') !== 0)) {
-                        continue;
-                    }
-
-                    $urlEsc  = htmlspecialchars($iconUrl, ENT_QUOTES, 'UTF-8');
-                    $nameEsc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
-                    $tiles .= '<img src="' . $urlEsc . '" alt="' . $nameEsc . '" title="' . $nameEsc . '" '
-                        . 'class="ph-pm-ico" loading="lazy" decoding="async">';
-                    $drawn[strtolower($name)] = true;
-                }
-            }
+        if ($cards) {
+            $tiles .= '<span class="ph-pm-cc" title="Credit/Debit Card">'
+                . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="18"'
+                . ' fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
+                . '<rect x="1" y="4" width="22" height="16" rx="2" ry="2"/>'
+                . '<line x1="1" y1="10" x2="23" y2="10"/>'
+                . '<line x1="5" y1="15" x2="9" y2="15"/>'
+                . '</svg></span>';
         }
 
-        // A gateway the console's list shows no icon for (the sandbox's Test provider, a type with no logo) is named, as
-        // J2Commerce's and Phoca Cart's cards name it.
-        foreach ($gateways as $gateway) {
-            $name = is_string($gateway['providerType'] ?? null) ? $gateway['providerType'] : '';
-            if ($name === '' || isset($drawn[strtolower($name)])) {
-                continue;
+        if ($banks) {
+            $tiles .= '<span class="ph-pm-cc ph-pm-bank" title="Bank account" aria-label="Bank account">'
+                . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="18"'
+                . ' fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">'
+                . '<path d="M3 10l9-6 9 6"/>'
+                . '<line x1="5" y1="10" x2="5" y2="18"/><line x1="10" y1="10" x2="10" y2="18"/>'
+                . '<line x1="14" y1="10" x2="14" y2="18"/><line x1="19" y1="10" x2="19" y2="18"/>'
+                . '<line x1="3" y1="20" x2="21" y2="20"/>'
+                . '</svg></span>';
+        }
+
+        foreach ($providers as $type => $provider) {
+            $name    = is_string($provider['name'] ?? null) && $provider['name'] !== '' ? $provider['name'] : $type;
+            $nameEsc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+
+            // its logo for a light ground, else the one for a dark ground where that is missing, empty or refused here
+            // (XSS guard: only an https:// or data:image/ address)
+            $iconUrl = '';
+            foreach ([$provider['logo'] ?? null, $provider['darkLogo'] ?? null] as $candidate) {
+                if (is_string($candidate) && (strpos($candidate, 'https://') === 0 || strpos($candidate, 'data:image/') === 0)) {
+                    $iconUrl = $candidate;
+                    break;
+                }
             }
 
-            $drawn[strtolower($name)] = true;
-            $nameEsc = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
-            $tiles  .= '<span class="ph-pm-cc ph-pm-name" title="' . $nameEsc . '">' . $nameEsc . '</span>';
+            // A provider with no logo (the sandbox's Test provider) is named, as J2Commerce's and Phoca Cart's cards name it.
+            $tiles .= $iconUrl !== ''
+                ? '<img src="' . htmlspecialchars($iconUrl, ENT_QUOTES, 'UTF-8') . '" alt="' . $nameEsc . '" title="' . $nameEsc . '" '
+                    . 'class="ph-pm-ico" loading="lazy" decoding="async">'
+                : '<span class="ph-pm-cc ph-pm-name" title="' . $nameEsc . '">' . $nameEsc . '</span>';
         }
 
         if ($tiles === '') {
@@ -471,19 +453,18 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Fetch (and per-request cache) the checkout-methods API response.
+     * How a payer pays through a gateway on PaymentHood's checkout page, as it lists them (waysToPay: card, bankAccount,
+     * providerPage, each a word): none for one the page does not offer.
+     *
+     * @return string[]
      */
-    private function getCheckoutMethods(): array
+    private static function waysToPay(array $gateway): array
     {
-        if ($this->checkoutMethodsCache !== null) {
-            return $this->checkoutMethodsCache;
-        }
-        if ($this->needsSetup()) {
-            return $this->checkoutMethodsCache = [];
-        }
+        $ways = is_array($gateway['waysToPay'] ?? null) ? $gateway['waysToPay'] : [];
 
-        // The console's own list: version 2's list of gateways has no icons and no checkout groups.
-        return $this->checkoutMethodsCache = $this->api()->fetchCheckoutMethods() ?? [];
+        return array_values(array_filter($ways, static function ($way): bool {
+            return is_string($way) && $way !== '';
+        }));
     }
 
     /**
@@ -749,7 +730,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     /**
      * The order's payment: made now, or, where the order's reference names one already, that one. Returns the payment
-     * (version 2's: of the order's reference, in a status this version knows, of the order's amount), or why there is
+     * (of the order's reference, in a status this version knows, of the order's amount), or why there is
      * none: 'inactive' (the app's project is unpaid or closed), 'currency' (no gateway of the app takes it), 'uncertain'
      * (no answer, or one that tells nothing: the buyer may try again), or 'failed'.
      *
@@ -1141,8 +1122,10 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return $this->answerEvent(400, 'not_an_event');
         }
 
-        // Its source names its app: the one whose token and signing secret it carries, whatever mode the shop is in.
-        if ($event['source'] !== '/v2/apps/' . $app['app_id']) {
+        // Its source names its app: the one whose token and signing secret it carries, whatever mode the shop is in. The
+        // merchant API writes /apps/{appId}; an event made before its version 1, which a person may send again from the
+        // console for as long as PaymentHood keeps it, /v2/apps/{appId}. Both are taken, for good.
+        if (!in_array($event['source'], self::eventSources($app['app_id']), true)) {
             $this->log('Event refused: its source is not the ' . $app['mode'] . ' app, whose token it carries | id=' . $eventId, 'warning', 'event.body');
             return $this->answerEvent(400, 'another_app');
         }
@@ -1274,8 +1257,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     /**
      * The app whose events carry $token as their Bearer token, with its key and its signing secret: each app's shop was
      * subscribed with a token of its own at the connect. Null for none of them, and whenever the shop holds no connection
-     * to the merchant API version 2, or tokens of version 1 anywhere, which no call is made with. Both apps' tokens are
-     * compared, a match or not, each in constant time.
+     * of shops' keys, or tokens of before 2.2.0 anywhere, which no call is made with. Both apps' tokens are compared, a
+     * match or not, each in constant time.
      *
      * @param array $settings ConnectionStore::read()
      * @return array|null appOf()'s
@@ -1284,7 +1267,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     {
         $connection = $settings['connection'];
 
-        if ($settings['legacy'] !== [] || !ConnectionStore::isV2($connection)) {
+        if ($settings['legacy'] !== [] || !ConnectionStore::isUsable($connection)) {
             $this->log(
                 'Event refused: unauthorized - the shop is not connected to PaymentHood'
                     . ($connection !== [] || $settings['legacy'] !== [] ? ' (connected by an earlier version: Reconnect to PaymentHood in the plugin settings)' : ''),
@@ -1349,6 +1332,17 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $this->log($line, 'warning', 'event.signature');
 
         return false;
+    }
+
+    /**
+     * The sources an event of an app may name: /apps/{appId}, as the merchant API writes it, and /v2/apps/{appId}, as an
+     * event made before its version 1 names it.
+     *
+     * @return string[]
+     */
+    private static function eventSources(string $appId): array
+    {
+        return ['/apps/' . $appId, '/v2/apps/' . $appId];
     }
 
     /** Whether a body is a CloudEvent this plugin reads: of specversion 1.0, with an id, a type and a source, each a string. */
@@ -1488,7 +1482,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             return '';
         }
 
-        // The payment on the console, which opens it by its version 2 id, at the app it is of.
+        // The payment on the console, which opens it by its id, at the app it is of.
         $consoleUrl = ApiClient::CONSOLE_URL . '/apps/' . rawurlencode($appId) . '/payments/' . rawurlencode($paymentId);
 
         $logoLight  = htmlspecialchars(AssetVersion::url('media/plg_vmpayment_paymenthood/images/logos/paymenthood-logo-light.png'), ENT_QUOTES, 'UTF-8');
@@ -1526,7 +1520,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     protected function checkConditions($cart, $method, $cart_prices)
     {
-        // A shop with no connection, one with tokens of version 1 that no call is made with, one whose active app's shop
+        // A shop with no connection, one with tokens of before 2.2.0 that no call is made with, one whose active app's shop
         // was not subscribed to its events, or one whose plugin table lacks a column a payment is bound with takes no
         // payment: the checkout does not offer the method.
         $notTaken = $this->whyNoPayment();
@@ -1563,33 +1557,56 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Whether a gateway of the active app takes the method's payment currency, the one the order is paid in. Gateways that
-     * cannot be read take none: the checkout offers no payment that could not start.
+     * Whether a gateway of the active app takes the method's payment currency, the one the order is paid in, and is one
+     * PaymentHood's checkout page offers: with a way to pay through it there (waysToPay). With none, the payer would land
+     * on a page with no way to pay. Gateways that cannot be read take none: the checkout offers no payment that could not
+     * start.
      */
     private function takesCurrency($method): bool
     {
-        return $this->gatewaysFor($method) !== [];
+        foreach ($this->gatewaysFor($method) as $gateway) {
+            if (self::waysToPay($gateway) !== []) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * The active app's gateways that take the method's payment currency, the one the order is paid in
-     * (GET /v2/apps/{appId}/payment-profiles?currency=...), asked once per currency and request; [] where none does, or
-     * they could not be read.
+     * (GET /v1/apps/{appId}/gateways?currency=...), each with its provider and its ways to pay, asked once per currency and
+     * request; [] where none does, or they could not be read. An app that takes no payments (its project unpaid or closed)
+     * is refused there, appInactive, as at a payment's start: it has none, and the log says it is inactive.
      */
     private function gatewaysFor($method): array
     {
         $method = clone $method;
         $code   = (string) shopFunctions::getCurrencyByID(self::getPaymentCurrency($method), 'currency_code_3');
 
+        // an app found inactive takes no payment in any currency for the rest of the request
+        if ($this->appInactive) {
+            return [];
+        }
+
         if (!array_key_exists($code, $this->currencyCache)) {
-            $profiles = $code !== '' ? $this->api()->listProfiles($code) : null;
+            $reply    = $code !== '' ? $this->api()->listGateways($code) : null;
+            $gateways = $reply !== null ? ApiClient::gatewaysOf($reply) : null;
 
-            $this->currencyCache[$code] = is_array($profiles) ? array_values(array_filter($profiles, 'is_array')) : [];
+            $this->currencyCache[$code] = $gateways ?? [];
+            $offered                    = array_filter($this->currencyCache[$code], static function (array $gateway): bool {
+                return self::waysToPay($gateway) !== [];
+            });
 
-            if ($this->currencyCache[$code] === []) {
+            if ($reply !== null && ApiClient::isAppInactive($reply)) {
+                $this->appInactive = true;
+                $this->log('Checkout: the method is not offered - the ' . $this->getActiveCredentials()['mode']
+                    . ' app is inactive (its project is unpaid or closed)', 'warning', 'checkout.inactive');
+            } elseif ($offered === []) {
                 $this->log(
-                    'Checkout: the method is not offered - '
-                        . ($profiles === null ? 'the gateways of the app could not be read' : 'no gateway of the app takes ' . $code),
+                    'Checkout: the method is not offered - ' . ($gateways === null ? 'the gateways of the app could not be read'
+                        : ($gateways === [] ? 'no gateway of the app takes ' . $code
+                            : 'no gateway of the app that takes ' . $code . ' is offered on PaymentHood\'s checkout page (none has a way to pay there)')),
                     'info',
                     'checkout.currency'
                 );
@@ -1627,7 +1644,12 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         $paymentId = (string) $payment['paymentId'];
         $revision  = is_string($payment['revision'] ?? null) ? $payment['revision'] : '';
 
-        $this->underOrderLock($orderId, function (array $locked) use ($orderId, $trigger, $app, $payment, $paymentId, $revision, &$result): void {
+        // The name a status change's comment gives the payment's provider, read before the lock: nothing is asked of
+        // PaymentHood under it.
+        $providerName = $this->providerNameOf($payment);
+
+        $this->underOrderLock($orderId, function (array $locked) use ($orderId, $trigger, $app, $payment, $paymentId, $revision, $providerName,
+            &$result): void {
             $skip = static function (string $outcome, string $reason) use (&$result): void {
                 $result['outcome'] = $outcome;
                 $result['reason']  = $reason;
@@ -1700,7 +1722,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
                 if ($orders->updateStatusForOneOrder($orderId, [
                     'order_status'      => $newStatus,
                     'customer_notified' => 1,
-                    'comments'          => $this->statusComment($trigger, $decided, $payment),
+                    'comments'          => $this->statusComment($trigger, $decided, $payment, $providerName),
                 ], true) === false) {
                     throw new \RuntimeException('The order\'s status was not written.');
                 }
@@ -1864,8 +1886,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Whether a payment's revision is older than the one applied: decimal strings both, as version 2 writes them (its
-     * change time, in ticks), compared as numbers of any length. Any other revision, or none, is not compared.
+     * Whether a payment's revision is older than the one applied: decimal strings both, as the merchant API writes them
+     * (its change time, in ticks), compared as numbers of any length. Any other revision, or none, is not compared.
      */
     private static function isOlderRevision(string $revision, string $applied): bool
     {
@@ -2062,7 +2084,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             . ($reason !== '' ? ' ' . vmText::sprintf('VMPAYMENT_PAYMENTHOOD_NOTE_DISPUTE_REASON', $reason) : '')]];
     }
 
-    /** The note of what was refunded, beside what was captured; none where no amount above zero is told in version 2's form. */
+    /** The note of what was refunded, beside what was captured; none where no amount above zero is told in the strict form. */
     private static function refundNote(array $payment): array
     {
         $minor = self::minorUnitsOf($payment['refundedAmount'] ?? null);
@@ -2103,7 +2125,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         return ['hold' => [$value, vmText::sprintf($key, $payment['paymentId'], self::amountOf($captured))]];
     }
 
-    /** An amount as a note says it, "12.50 EUR"; where it is none in version 2's form, "not told". */
+    /** An amount as a note says it, "12.50 EUR"; where it is none in the strict form, "not told". */
     private static function amountOf($money): string
     {
         return self::minorUnitsOf($money) !== null ? self::money($money) : vmText::_('VMPAYMENT_PAYMENTHOOD_NOTE_NO_AMOUNT');
@@ -2116,13 +2138,42 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * The comment of a status change: the state, what was captured and refunded, the dispute with its reason, the gateway,
-     * its transaction id and the payment.
+     * The name a status change's comment gives a payment's provider, as it writes it ("Stripe", "Authorize.Net"): from
+     * PaymentHood's list of providers (Service\ProviderList, which the site keeps an hour, read with the short timeout where
+     * it is not kept), else, where the list can't be read or names it not, its word ("stripe"); '' for a payment that names
+     * none. Asked only of a payment whose read may change its order's status (captured, or ended unpaid): the comment of a
+     * status change alone names it. Its caller asks before the order's row is locked.
      */
-    private function statusComment(string $trigger, string $state, array $payment): string
+    private function providerNameOf(array $payment): string
     {
-        $gateway       = is_string($payment['gateway']['type'] ?? null) ? $payment['gateway']['type'] : '';
-        $transactionId = is_string($payment['gateway']['transactionId'] ?? null) ? $payment['gateway']['transactionId'] : '';
+        $type = self::told($payment['provider']['type'] ?? null);
+
+        if ($type === '' || !in_array($payment['status'] ?? null, ['captured', 'failed', 'canceled', 'expired'], true)) {
+            return $type;
+        }
+
+        if ($this->providers === null) {
+            try {
+                $this->providers = ProviderList::read([$this, 'log'], true);
+            } catch (\Throwable $e) {
+                $this->logFailure('sync.provider', 'The providers\' names could not be read', $e);
+                $this->providers = [];
+            }
+        }
+
+        // A name in letters, digits, spaces and . , _ : - ( ) alone, as a comment of the order's history takes it.
+        $name = trim(substr((string) preg_replace('/[^A-Za-z0-9 .,_:()-]/', '', ProviderList::nameOf($type, $this->providers)), 0, 100));
+
+        return $name !== '' ? $name : $type;
+    }
+
+    /**
+     * The comment of a status change: the state, what was captured and refunded, the dispute with its reason, the provider
+     * (by its name, providerNameOf()'s), its transaction id and the payment.
+     */
+    private function statusComment(string $trigger, string $state, array $payment, string $provider): string
+    {
+        $transactionId = is_string($payment['provider']['transactionId'] ?? null) ? $payment['provider']['transactionId'] : '';
         $captured      = self::minorUnitsOf($payment['capturedAmount'] ?? null) !== null ? self::money($payment['capturedAmount']) : '';
         $refunded      = !in_array(self::minorUnitsOf($payment['refundedAmount'] ?? null), [null, '0'], true) ? self::money($payment['refundedAmount']) : '';
         $dispute       = self::told($payment['dispute']['status'] ?? null);
@@ -2132,7 +2183,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             . ($captured !== '' ? " Captured: {$captured}." : '')
             . ($refunded !== '' ? " Refunded: {$refunded}." : '')
             . ($dispute !== '' ? " Dispute: {$dispute}" . ($reason !== '' ? ", reason: {$reason}" : '') . '.' : '')
-            . ($gateway !== '' ? " Gateway: {$gateway}." : '')
+            . ($provider !== '' ? " Provider: {$provider}." : '')
             . ($transactionId !== '' ? " TxID: {$transactionId}." : '')
             . ' PaymentID: ' . $payment['paymentId'] . '.';
     }
@@ -2174,17 +2225,17 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         }
     }
 
-    /** The statuses of a payment of version 2; any other, or none, is one this version does not know. */
+    /** The statuses of a payment of the merchant API; any other, or none, is one this version does not know. */
     private const STATUSES = ['created', 'pending', 'authorized', 'captured', 'failed', 'canceled', 'expired'];
 
-    /** Whether a payment's status is one of version 2's that this version knows. */
+    /** Whether a payment's status is one of the merchant API's that this version knows. */
     private static function statusKnown(array $payment): bool
     {
         return is_string($payment['status'] ?? null) && in_array($payment['status'], self::STATUSES, true);
     }
 
     /**
-     * What a payment of version 2 is for its order, whose currency is $currency:
+     * What a payment is for its order, whose currency is $currency:
      *   'paid'                captured and ready to fulfil (no review hold, refund, open or lost dispute, or unknown outcome)
      *   'refunded'            captured, and refunded in full
      *   'dispute_lost'        captured, with a lost dispute
@@ -2196,7 +2247,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
      *   'pending'             not paid yet (created, pending, authorized), which changes nothing yet
      *   'unknown'             a status this version does not know, or none: nothing is done with it
      * A refund is weighed against the captured amount alone, both in the order's currency and in the strict form of
-     * version 2's money (minorUnitsOf()): one that is not tells nothing of the whole, and moves nothing.
+     * the merchant API's money (minorUnitsOf()): one that is not tells nothing of the whole, and moves nothing.
      */
     private static function stateOf(array $payment, string $currency): string
     {
@@ -2287,8 +2338,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     /**
      * A money object's amount in its currency's minor units (cents of EUR, yen of JPY), as a string of digits ('0' for
-     * none): null unless it is version 2's strict form, a value that is a decimal string of digits with no more decimals
-     * than its currency has (no sign, no exponent, never a number) and a currency of three capitals.
+     * none): null unless it is the merchant API's strict form, a value that is a decimal string of digits with no more
+     * decimals than its currency has (no sign, no exponent, never a number) and a currency of three capitals.
      */
     private static function minorUnitsOf($money): ?string
     {
@@ -2321,13 +2372,13 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
         return CurrencyDecimals::fromMinorUnits((string) self::minorUnitsOf($money), $money['currency']) . ' ' . $money['currency'];
     }
 
-    /** Whether an answer is a payment of version 2 of this id, with its status. */
+    /** Whether an answer is a payment of this id, with its status. */
     private static function isPayment($json, string $paymentId): bool
     {
         return is_array($json) && ($json['paymentId'] ?? null) === $paymentId && is_string($json['status'] ?? null) && $json['status'] !== '';
     }
 
-    /** Whether an answer is a payment of version 2 with this reference: an id, a status and the reference. */
+    /** Whether an answer is a payment with this reference: an id, a status and the reference. */
     private static function isPaymentOf($json, string $referenceId): bool
     {
         return is_array($json) && is_string($json['paymentId'] ?? null) && $json['paymentId'] !== ''
@@ -2394,7 +2445,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
 
     /**
      * Write what was applied on the order's payment row: the state decided, the read's revision (where it is one, as
-     * version 2 writes them), the notes written, the gateway's transaction id, the payment as kept.
+     * the merchant API writes them), the notes written, the provider's transaction id, the payment as kept.
      */
     private function updatePaymentRow(int $rowId, string $decided, array $payment, array $notes): bool
     {
@@ -2410,7 +2461,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             $query->set($db->quoteName('paymenthood_revision') . ' = ' . $db->quote($payment['revision']));
         }
 
-        $transactionId = $payment['gateway']['transactionId'] ?? null;
+        $transactionId = $payment['provider']['transactionId'] ?? null;
         if (is_string($transactionId) && $transactionId !== '') {
             $query->set($db->quoteName('paymenthood_transaction_id') . ' = ' . $db->quote($transactionId));
         }
@@ -2476,7 +2527,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
             'mode'         => $isSandbox ? 'sandbox' : 'live',
             'app_id'       => (string) ($connection[$prefix . 'app_id'] ?? ''),
             'token'        => (string) ($connection[$prefix . 'token'] ?? ''),
-            'usable'       => $settings['legacy'] === [] && ConnectionStore::isV2($connection),
+            'usable'       => $settings['legacy'] === [] && ConnectionStore::isUsable($connection),
             'events'       => ($connection[$prefix . 'events'] ?? '') === '1',
             'site_url'     => ConnectService::siteUrl($connection),
             'sandbox_flag' => $isSandbox,
@@ -2486,9 +2537,8 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * Whether the shop has no connection to make a call with: none, or none of the merchant API version 2 whole (both
-     * keys, both events' tokens and both signing secrets), or tokens of version 1 left anywhere, which no call is made
-     * with.
+     * Whether the shop has no connection to make a call with: none, or none of shops' keys whole (both keys, both events'
+     * tokens and both signing secrets), or tokens of before 2.2.0 left anywhere, which no call is made with.
      */
     public function needsSetup(): bool
     {
@@ -2620,7 +2670,7 @@ class plgVmPaymentPaymenthood extends vmPSPlugin
     }
 
     /**
-     * The order's payment request (POST /v2/apps/{appId}/payments): the order's id as its reference and as its order,
+     * The order's payment request (POST /v1/apps/{appId}/payments): the order's id as its reference and as its order,
      * what it is owed in the payment currency (amountDue()'s), automatic capture, its customer, and the buyer's return
      * address. null for an order of nothing to pay.
      *

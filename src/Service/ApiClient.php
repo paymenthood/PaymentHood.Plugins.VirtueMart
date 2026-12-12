@@ -2,10 +2,10 @@
 /**
  * PaymentHood API Client
  *
- * Every call the plugin makes to PaymentHood: its merchant API version 2 (https://www.paymenthood.com/developer/v2/), with
- * the key of one app's shop ("ph_live_..." or "ph_sandbox_..."), and on the console API the connect, the shop's event
- * subscription, the retirement of the shop's key at a disconnect and the two anonymous reads that the settings and the
- * checkout list show.
+ * Every call the plugin makes to PaymentHood, all of them to its merchant API version 1
+ * (https://www.paymenthood.com/developer/v1/): the payments, the app and its gateways, the shop's event subscription and
+ * the retirement of the shop's key, with the key of one app's shop ("ph_live_..." or "ph_sandbox_..."); the connect's
+ * trade of its code, which is its own proof; and the providers, which anyone may read.
  *
  * Every call has a connect timeout and a total timeout. A refusal is logged by its problem (RFC 9457: its status, code,
  * detail and trace id), never with the key, a token, a code or an answer that could hold one.
@@ -24,16 +24,13 @@ class ApiClient
     /** PaymentHood's console, where an admin connects the shop and manages its gateways */
     const CONSOLE_URL = 'https://console.paymenthood.com';
 
-    /** The console API: the connect, a shop's event subscription and its key's retirement, the providers and the checkout methods */
-    const CONSOLE_API_URL = 'https://console-api.paymenthood.com/api';
-
-    /** The merchant API's origin: version 2's paths start at /v2/apps/{appId} */
+    /** The merchant API's origin: version 1's paths start at /v1/apps/{appId} (a connect's trade at /v1/projects/{projectId}) */
     const MERCHANT_API_URL = 'https://merchant-api.paymenthood.com';
 
-    /** The merchant API whose keys a connect asks for */
-    const API_VERSION = 2;
+    /** The connect's protocol, which the console's connect page and the trade of its code are told: 3 */
+    const API_VERSION = 3;
 
-    /** What a key of the merchant API version 2 starts with; a token of version 1 does not */
+    /** What a shop's key starts with; a token a connect before 2.2.0 stored, of the API the plugin used then, does not */
     const KEY_PREFIX = 'ph_';
 
     /** Seconds to connect, and for a whole call */
@@ -52,10 +49,10 @@ class ApiClient
     const RETIRE_CONNECT_TIMEOUT = 5;
     const RETIRE_TIMEOUT         = 10;
 
-    /** @var string The app the calls are for, '' for the console calls that name none */
+    /** @var string The app the calls are for, '' for the calls that name none (the connect's trade, the providers) */
     private $appId;
 
-    /** @var string The app's key, '' for the anonymous calls */
+    /** @var string The app's key, '' for the calls made with none (the connect's trade, the providers) */
     private $key;
 
     /** @var callable|null fn(string $message, string $level, string $stage), PaymentHelper::log's */
@@ -68,27 +65,29 @@ class ApiClient
         $this->logger = $logger;
     }
 
-    /** Whether a stored token is a key of the merchant API version 2: no call is made with a token of version 1. */
+    /** Whether a stored token is a shop's key: no call is made with a token a connect before 2.2.0 stored. */
     public static function isKey(string $token): bool
     {
         return strlen($token) > strlen(self::KEY_PREFIX) && strncmp($token, self::KEY_PREFIX, strlen(self::KEY_PREFIX)) === 0;
     }
 
     /**
-     * The mode a key of version 2 is of, by its own prefix ('live' for "ph_live_...", 'sandbox' for "ph_sandbox_..."),
-     * whatever slot of the connection it sits in; '' for anything else, which is sent nowhere: a token of version 1, a key of
-     * no known mode, or one not of a key's form (visible ASCII alone, as it goes into a header).
+     * The mode a shop's key is of, by its own prefix ('live' for "ph_live_...", 'sandbox' for "ph_sandbox_..."), whatever
+     * slot of the connection it sits in; '' for anything else, which is sent nowhere: a token a connect before 2.2.0 stored,
+     * a key of no known mode, or one not of a key's form (visible ASCII alone, as it goes into a header).
      */
     public static function keyMode(string $token): string
     {
         return strlen($token) <= 8192 && preg_match('/\Aph_(live|sandbox)_[\x21-\x7E]+\z/', $token, $match) === 1 ? $match[1] : '';
     }
 
-    // ── The console API ──────────────────────────────────────────────────────
+    // ── The connect ──────────────────────────────────────────────────────────
 
     /**
-     * Complete a connect: trade the console's authorization code (it lives one minute), together with the code verifier
-     * this shop kept, for the project and a key of the merchant API version 2 of each of its two apps' shops.
+     * Complete a connect: trade the console's authorization code (it lives one minute, and works once), together with the
+     * code verifier this shop kept, for the project and a key of each of its two apps' shops
+     * (POST /v1/projects/{projectId}/connections). No key goes with it: the code, in the body, is the request's own proof,
+     * so it is sent as a key is, through curl or stream alone, following no redirect (send()).
      *
      * Only the HTTP status of a refusal is logged: the request holds the code and the verifier, and the answer the keys
      * and the signing secrets.
@@ -99,9 +98,9 @@ class ApiClient
     {
         $reply = $this->send(
             'POST',
-            self::CONSOLE_API_URL . '/projects/' . rawurlencode($projectId) . '/connections',
-            ['codeVerifier' => $codeVerifier, 'apiVersion' => self::API_VERSION],
-            $authorizationCode,
+            self::MERCHANT_API_URL . '/v1/projects/' . rawurlencode($projectId) . '/connections',
+            ['authorizationCode' => $authorizationCode, 'codeVerifier' => $codeVerifier, 'apiVersion' => self::API_VERSION],
+            '',
             [$authorizationCode, $codeVerifier],
             'createConnection',
             false
@@ -110,17 +109,20 @@ class ApiClient
         return ['code' => $reply['status'], 'data' => is_array($reply['json']) ? $reply['json'] : null];
     }
 
+    // ── The key's own shop: its events and the key itself ────────────────────
+
     /**
-     * Subscribe the app's shop to its payment events: PaymentHood posts each change of the shop's payments to $url, with
-     * "Authorization: Bearer $token". The address and its token are set together, in place of any set before.
+     * Subscribe the key's own shop to its payment events (PUT /v1/apps/{appId}/event-subscription): PaymentHood posts each
+     * change of the shop's payments to $url, with "Authorization: Bearer $token". The address and its token are set
+     * together, in place of any set before.
      *
      * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
      */
-    public function setEventSubscription(string $shopId, string $url, string $token): array
+    public function setEventSubscription(string $url, string $token): array
     {
         return $this->send(
             'PUT',
-            $this->eventSubscriptionUrl($shopId),
+            $this->appUrl('/event-subscription'),
             ['url' => $url, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $token],
             $this->key,
             [$token],
@@ -129,67 +131,62 @@ class ApiClient
     }
 
     /**
-     * End the app's shop's payment events (an address of none), for a shop the shop forgets: with the short timeouts, and
-     * nothing logged here, as the caller logs its own line (no answer's words in it).
+     * The key's own shop's event subscription (GET /v1/apps/{appId}/event-subscription): the address its events go to, none
+     * where it has none, never the header sent with them. Read before a subscription is ended, as two installations may share
+     * the shop (a store and its staging copy, each with its own key): with the short timeouts, and nothing logged here, as the
+     * caller logs its own line (no answer's words in it).
      *
      * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
      */
-    public function endEventSubscription(string $shopId): array
+    public function getEventSubscription(): array
     {
-        return $this->send('PUT', $this->eventSubscriptionUrl($shopId), ['url' => null], $this->key, [], 'endEventSubscription', false,
+        return $this->send('GET', $this->appUrl('/event-subscription'), null, $this->key, [], 'getEventSubscription', false,
             self::RETIRE_CONNECT_TIMEOUT, self::RETIRE_TIMEOUT, false);
     }
 
     /**
-     * Retire the key this client holds, at PaymentHood: the key that calls retires itself. 204 when it is retired now or was
-     * already (asked again, it is 204 again); 401 when PaymentHood takes no such key from this server; anything else, or no
-     * answer, tells nothing, and only 204 is retired. With the short timeouts, and nothing logged here, as the caller logs
-     * its own line.
+     * End the payment events of the key's own shop (an address of none), for a shop the shop forgets: with the short
+     * timeouts, and nothing logged here, as the caller logs its own line (no answer's words in it).
+     *
+     * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
+     */
+    public function endEventSubscription(): array
+    {
+        return $this->send('PUT', $this->appUrl('/event-subscription'), ['url' => null], $this->key, [], 'endEventSubscription', false,
+            self::RETIRE_CONNECT_TIMEOUT, self::RETIRE_TIMEOUT, false);
+    }
+
+    /**
+     * Retire the key this client holds, at PaymentHood (DELETE /v1/apps/{appId}/key): the key that calls retires itself. 204
+     * when it is retired now or was already (asked again, it is 204 again); 401 when PaymentHood takes no such key; 403 under
+     * another app's id, the key kept; anything else, or no answer, tells nothing, and only 204 is retired. With the short
+     * timeouts, and nothing logged here, as the caller logs its own line.
      *
      * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
      */
     public function retireKey(): array
     {
-        return $this->send('DELETE', self::CONSOLE_API_URL . '/shop-keys/current', null, $this->key, [], 'retireKey', false,
+        return $this->send('DELETE', $this->appUrl('/key'), null, $this->key, [], 'retireKey', false,
             self::RETIRE_CONNECT_TIMEOUT, self::RETIRE_TIMEOUT, false);
     }
 
-    private function eventSubscriptionUrl(string $shopId): string
-    {
-        return self::CONSOLE_API_URL . '/apps/' . rawurlencode($this->appId) . '/shops/' . rawurlencode($shopId) . '/event-subscription';
-    }
+    // ── The providers ────────────────────────────────────────────────────────
 
     /**
-     * The app's checkout methods (the card, and each provider with its icons): display only, and empty for an app with no
-     * gateway. An anonymous read of the console API: the key is not sent. null when it fails.
+     * Every provider PaymentHood offers (GET /v1/providers): its word, its name and its logos. Anyone may read it: no key is
+     * sent. [] when it fails. Service\ProviderList keeps it.
+     *
+     * @param int $connectTimeout The connect's timeout: READ_CONNECT_TIMEOUT where an order waits on the read
+     * @param int $timeout        The whole call's: READ_TIMEOUT where an order waits on the read
      */
-    public function fetchCheckoutMethods(): ?array
+    public function fetchProviders(int $connectTimeout = self::CONNECT_TIMEOUT, int $timeout = self::TIMEOUT): array
     {
-        if ($this->appId === '') {
-            return null;
-        }
-
-        $reply = $this->send(
-            'GET',
-            self::CONSOLE_API_URL . '/apps/' . rawurlencode($this->appId) . '/payment-profiles/payment-checkout-methods',
-            null,
-            '',
-            [],
-            'fetchCheckoutMethods'
-        );
-
-        return $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : null;
-    }
-
-    /** Every provider PaymentHood supports, with its icons, for the settings: an anonymous read. [] when it fails. */
-    public function fetchProviders(): array
-    {
-        $reply = $this->send('GET', self::CONSOLE_API_URL . '/apps/providers', null, '', [], 'fetchProviders');
+        $reply = $this->send('GET', self::MERCHANT_API_URL . '/v1/providers', null, '', [], 'fetchProviders', true, $connectTimeout, $timeout);
 
         return $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : [];
     }
 
-    // ── The merchant API version 2 ───────────────────────────────────────────
+    // ── The app, its gateways and its payments ───────────────────────────────
 
     /** The app: isActive, isSetupCompleted, isSandbox, projectEndTime, and the key's shop and scopes. */
     public function getApp(): array
@@ -197,13 +194,34 @@ class ApiClient
         return $this->merchant('GET', '', null, 'getApp');
     }
 
-    /** The app's gateways that take a payment in the currency (ISO 4217), or null when they could not be read. */
-    public function listProfiles(string $currency): ?array
+    /**
+     * The app's gateways (GET /v1/apps/{appId}/gateways), those that take a payment in the currency (ISO 4217) where one is
+     * named, else all of them: each with its provider (provider: type, name, logo, darkLogo) and how a payer pays through
+     * it on the checkout page (waysToPay: card, bankAccount, providerPage). gatewaysOf() reads the list of the reply; an app
+     * that takes no payments (its project unpaid or closed) is refused, isAppInactive().
+     *
+     * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
+     */
+    public function listGateways(string $currency = ''): array
     {
-        $reply = $this->merchant('GET', '/payment-profiles?' . http_build_query(['currency' => $currency], '', '&', PHP_QUERY_RFC3986),
-            null, 'listProfiles');
+        $query = $currency !== '' ? '?' . http_build_query(['currency' => $currency], '', '&', PHP_QUERY_RFC3986) : '';
 
-        return $reply['status'] === 200 && is_array($reply['json']) ? $reply['json'] : null;
+        return $this->merchant('GET', '/gateways' . $query, null, 'listGateways');
+    }
+
+    /**
+     * The gateways a reply of listGateways() lists, or null where they could not be read: a refusal, no answer, or an answer
+     * that is no list.
+     *
+     * @return array[]|null
+     */
+    public static function gatewaysOf(array $reply): ?array
+    {
+        $list = $reply['json'] ?? null;
+
+        return ($reply['status'] ?? 0) === 200 && is_array($list) && array_keys($list) === array_keys(array_values($list))
+            ? array_values(array_filter($list, 'is_array'))
+            : null;
     }
 
     /** A payment: 201 a new one, 200 the one its reference names where the input is the same, 409 referenceConflict. */
@@ -260,29 +278,22 @@ class ApiClient
     // ── Refusals ─────────────────────────────────────────────────────────────
 
     /**
-     * A refusal's problem (RFC 9457): its status, and the code, detail and trace id it names ('' where it names none). The
-     * console API answers its own refusals with a type name and a message, read as the code and the detail.
+     * A refusal's problem (RFC 9457): its status, and the code, detail and trace id it names ('' where it names none).
      *
      * @return array ['status' => int, 'code' => string, 'detail' => string, 'traceId' => string]
      */
     public static function problem(array $reply): array
     {
         $json = is_array($reply['json'] ?? null) ? $reply['json'] : [];
-        $text = static function (array $names) use ($json): string {
-            foreach ($names as $name) {
-                if (isset($json[$name]) && is_string($json[$name]) && $json[$name] !== '') {
-                    return $json[$name];
-                }
-            }
-
-            return '';
+        $text = static function (string $name) use ($json): string {
+            return isset($json[$name]) && is_string($json[$name]) ? $json[$name] : '';
         };
 
         return [
             'status'  => (int) ($reply['status'] ?? 0),
-            'code'    => $text(['code', 'typeName', 'TypeName']),
-            'detail'  => $text(['detail', 'message', 'Message']),
-            'traceId' => $text(['traceId']),
+            'code'    => $text('code'),
+            'detail'  => $text('detail'),
+            'traceId' => $text('traceId'),
         ];
     }
 
@@ -319,24 +330,30 @@ class ApiClient
 
     // ── Sending ──────────────────────────────────────────────────────────────
 
-    /** A call to /v2/apps/{appId}{path} with the app's key. */
+    /** The address of a path of the client's app: /v1/apps/{appId}{path}. */
+    private function appUrl(string $path): string
+    {
+        return self::MERCHANT_API_URL . '/v1/apps/' . rawurlencode($this->appId) . $path;
+    }
+
+    /** A call to /v1/apps/{appId}{path} with the app's key. */
     private function merchant(string $method, string $path, $body, string $what, int $connectTimeout = self::CONNECT_TIMEOUT,
         int $timeout = self::TIMEOUT): array
     {
-        return $this->send($method, self::MERCHANT_API_URL . '/v2/apps/' . rawurlencode($this->appId) . $path, $body, $this->key, [], $what,
-            true, $connectTimeout, $timeout);
+        return $this->send($method, $this->appUrl($path), $body, $this->key, [], $what, true, $connectTimeout, $timeout);
     }
 
     /**
-     * Every call the plugin makes goes through here. One that carries a credential in its Authorization header (an app's
-     * key, or the connect's code) goes through Joomla's curl or stream transport alone, told to follow no redirect, so the
-     * credential reaches PaymentHood's own address alone: a 3xx is the call's answer, a failure as any other. Joomla's
-     * socket transport follows any redirect with the request's headers, whatever it is told, so such a call is never made
-     * with it: where neither of the others is there, the call is not made, and answers as PaymentHood not reached (0).
+     * Every call the plugin makes goes through here. One that carries a credential (an app's key in its Authorization
+     * header, or the connect's code and verifier in its body: whatever is sent with a secret of its own) goes through
+     * Joomla's curl or stream transport alone, told to follow no redirect, so the credential reaches PaymentHood's own
+     * address alone: a 3xx is the call's answer, a failure as any other. Joomla's socket transport follows any redirect with
+     * the request's headers, whatever it is told, so such a call is never made with it: where neither of the others is
+     * there, the call is not made, and answers as PaymentHood not reached (0).
      *
      * @param array|\stdClass|null $body        Sent as JSON; null sends none
      * @param string               $bearer      The Authorization header's token, '' for none
-     * @param string[]             $secrets     Values no log line shows, beside the key
+     * @param string[]             $secrets     The credentials the request carries beside the key: no log line shows them
      * @param bool                 $explain     Whether a refusal's problem goes into the log (false: its status alone)
      * @param bool                 $logFailures Whether a failure is logged here (false: the caller logs its own line)
      * @return array ['status' => HTTP status, 0 when PaymentHood did not answer; 'json' => the decoded answer, or null]
@@ -358,7 +375,7 @@ class ApiClient
         }
 
         try {
-            $credential = $bearer !== '';
+            $credential = $bearer !== '' || $secrets !== [];
             $http       = HttpFactory::getHttp(self::httpOptions($connectTimeout, $timeout, !$credential), $credential ? ['curl', 'stream'] : null);
 
             switch ($method) {

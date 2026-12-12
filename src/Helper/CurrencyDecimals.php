@@ -4,7 +4,7 @@
  *
  * How many decimals each currency has (its ISO 4217 minor unit: JPY none, EUR two, KWD three), and an amount in them,
  * both ways: one sent to PaymentHood as decimal text ("1234" of JPY, "12.50" of EUR) and one PaymentHood answers, read in
- * its currency's minor units. PaymentHood's merchant API version 2 refuses a value written with more decimals than its
+ * its currency's minor units. PaymentHood's merchant API refuses a value written with more decimals than its
  * currency has ("1234.00" of JPY), so nothing is sent in a fixed two. The table is the one PaymentHood keeps
  * (CurrencyMinorUnits): a change there is made here too.
  *

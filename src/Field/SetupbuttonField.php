@@ -54,7 +54,7 @@ class SetupbuttonField extends FormField
         // that differs between domains (e.g. localhost vs. an HTTPS tunnel have separate
         // cookies/sessions), which made the same plugin show "connected" on one URL and
         // "disconnected" on the other. The connection is no field of this form at all: its keys
-        // must not be printed into the page. Tokens of version 1 anywhere, in the connection or
+        // must not be printed into the page. Tokens of before 2.2.0 anywhere, in the connection or
         // among the params of a version up to 2.0.13, are a connection to make again.
         $stored     = ConnectionStore::read();
         $connection = $stored['connection'];
@@ -64,7 +64,7 @@ class SetupbuttonField extends FormField
         if ($connection === [] && $stored['legacy'] === []) {
             $html .= $this->renderDisconnectedCard($logoLight, $logoDark);
         } else {
-            $usable = $stored['legacy'] === [] && ConnectionStore::isV2($connection);
+            $usable = $stored['legacy'] === [] && ConnectionStore::isUsable($connection);
             $html  .= $this->renderConnectedCard($logoLight, $logoDark,
                 $connection !== [] ? $connection : ConnectionStore::legacyConnection($stored['legacy']), $usable);
         }
@@ -248,8 +248,8 @@ HTML;
      * @param array $connection The stored connection (ConnectionStore::load()), or what the settings name of a version
      *                          up to 2.0.13's (ConnectionStore::legacyConnection()). Only the project's name and the three
      *                          ids are printed; the keys are used on the server alone, to ask each app for its state.
-     * @param bool  $usable     Whether it is a connection of the merchant API version 2 and no tokens of version 1 are
-     *                          left anywhere. One that is not gets the notice to connect again in place of the gateway
+     * @param bool  $usable     Whether it is a connection of shops' keys and no tokens of before 2.2.0 are left
+     *                          anywhere. One that is not gets the notice to connect again in place of the gateway
      *                          cards, and no call is made with its tokens.
      */
     private function renderConnectedCard(string $logoLight, string $logoDark, array $connection, bool $usable): string
@@ -350,15 +350,19 @@ HTML;
     // ── Gateway state check via API ──────────────────────────────────────────
 
     /**
-     * An app's state, for its card, as its key's own call finds it (GET /v2/apps/{appId}):
+     * An app's state, for its card, as its key's own calls find it (GET /v1/apps/{appId}, then its gateways):
      *   'inactive'      its project is unpaid or closed (isActive false, or a refusal coded appInactive)
      *   'refused'       the key was refused (401): the shop connects again
      *   'unknown'       PaymentHood did not answer, or answered otherwise (an answer that does not say whether the app is
      *                   active among them): no state is shown as ready on it
-     *   'ready'         active, with a gateway: the console's anonymous list of the app's checkout methods names one
-     *   'incomplete'    active, with no gateway (an empty list; version 2's isSetupCompleted waits for a first captured
+     *   'ready'         active, with a gateway (GET /v1/apps/{appId}/gateways) that takes the shop's currency, where it is
+     *                   known, and that PaymentHood's checkout page offers (a way to pay through it there), as the
+     *                   checkout asks
+     *   'not_offered'   active, with such gateways, none of which the checkout page offers: the checkout does not offer
+     *                   PaymentHood
+     *   'incomplete'    active, with no gateway (an empty list; the app's isSetupCompleted waits for a first captured
      *                   payment too, so it is no sign of a gateway)
-     *   'disconnected'  no key of version 2, which is never sent anywhere
+     *   'disconnected'  no shop's key, as no token of before 2.2.0 is ever sent anywhere
      */
     private function getGatewayState(string $appId, string $key, string $currency = ''): string
     {
@@ -387,17 +391,29 @@ HTML;
                 return 'inactive';
             }
 
-            // The shop's currency known, the setup is complete once a gateway of the app takes it, as the checkout asks (the
-            // merchant API's list, with the app's key); else once the console's anonymous list names a checkout method of it.
-            if ($currency !== '') {
-                $profiles = $api->listProfiles($currency);
+            // The shop's currency known, the setup is complete once a gateway of the app takes it, as the checkout asks; else
+            // once the app has a gateway at all. Either one the checkout page offers, with a way to pay through it there. An
+            // app that takes no payments is refused there too (appInactive), its project unpaid or closed meanwhile.
+            $listed   = $api->listGateways($currency);
+            $gateways = ApiClient::gatewaysOf($listed);
 
-                return $profiles === null ? 'unknown' : ($profiles !== [] ? 'ready' : 'incomplete');
+            if (ApiClient::isAppInactive($listed)) {
+                return 'inactive';
             }
 
-            $methods = $api->fetchCheckoutMethods();
+            if ($gateways === null) {
+                return 'unknown';
+            }
 
-            return $methods === null ? 'unknown' : ($methods !== [] ? 'ready' : 'incomplete');
+            foreach ($gateways as $gateway) {
+                foreach (is_array($gateway['waysToPay'] ?? null) ? $gateway['waysToPay'] : [] as $way) {
+                    if (is_string($way) && $way !== '') {
+                        return 'ready';
+                    }
+                }
+            }
+
+            return $gateways !== [] ? 'not_offered' : 'incomplete';
         } catch (\Throwable $e) {
             // The settings show whatever happens here, and nothing as ready.
             return 'unknown';
@@ -424,16 +440,18 @@ HTML;
             ? 'Test environment for trial transactions'
             : 'Production environment for real payments';
 
-        // where no gateway takes the shop's currency, the card names it
-        $statusLabel = $state === 'incomplete' && $currency !== ''
-            ? htmlspecialchars(Text::sprintf('PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_NO_CURRENCY', $currency), ENT_QUOTES, 'UTF-8')
+        // where no gateway takes the shop's currency, or none that does is offered at checkout, the card names it
+        $statusLabel = in_array($state, ['incomplete', 'not_offered'], true) && $currency !== ''
+            ? htmlspecialchars(Text::sprintf($state === 'incomplete' ? 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_NO_CURRENCY'
+                : 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_NOT_OFFERED_IN', $currency), ENT_QUOTES, 'UTF-8')
             : self::text(match ($state) {
-            'ready'      => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_READY',
-            'incomplete' => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_INCOMPLETE',
-            'inactive'   => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_INACTIVE',
-            'refused'    => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_REFUSED',
-            'unknown'    => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_UNKNOWN',
-            default      => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAYS_NOT_CONNECTED',
+            'ready'       => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_READY',
+            'incomplete'  => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_INCOMPLETE',
+            'not_offered' => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_NOT_OFFERED',
+            'inactive'    => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_INACTIVE',
+            'refused'     => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_REFUSED',
+            'unknown'     => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAY_UNKNOWN',
+            default       => 'PLG_VMPAYMENT_PAYMENTHOOD_GATEWAYS_NOT_CONNECTED',
         });
 
         $eventsLabel = $eventsSet || $state === 'disconnected'
@@ -448,9 +466,9 @@ HTML;
         });
 
         $btnClass = match ($state) {
-            'ready'      => 'btn btn-sm btn-primary ph-gateway-card__action',
-            'incomplete' => 'btn btn-sm btn-warning ph-gateway-card__action',
-            default      => 'btn btn-sm btn-outline-secondary ph-gateway-card__action',
+            'ready'                     => 'btn btn-sm btn-primary ph-gateway-card__action',
+            'incomplete', 'not_offered' => 'btn btn-sm btn-warning ph-gateway-card__action',
+            default                     => 'btn btn-sm btn-outline-secondary ph-gateway-card__action',
         };
 
         if ($state !== 'disconnected' && $state !== 'refused' && $appId !== '') {

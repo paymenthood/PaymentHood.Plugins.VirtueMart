@@ -37,9 +37,9 @@ namespace PaymenthoodChecks {
         public const SANDBOX_WEBHOOK_TOKEN  = '2222222222222222222222222222222222222222222222222222222222222222';
         public const SANDBOX_SIGNING_SECRET = 'whsec_c2FuZGJveC1zaWduaW5nLXNlY3JldC1vZi10aGUtY2hlY2s=';
 
-        /** Tokens of the merchant API version 1, as a connect before 2.2.0 stored them. */
-        public const LIVE_V1_TOKEN    = 'live.v1.token';
-        public const SANDBOX_V1_TOKEN = 'sandbox.v1.token';
+        /** Tokens of the API the plugin used before 2.2.0, as a connect before 2.2.0 stored them. */
+        public const LIVE_OLD_TOKEN    = 'live.old.token';
+        public const SANDBOX_OLD_TOKEN = 'sandbox.old.token';
 
         public static string $siteSecret = self::SITE_SECRET;
 
@@ -184,10 +184,16 @@ namespace PaymenthoodChecks {
         /** Every stylesheet and script a page was given. */
         public static array $assets = [];
 
+        /** @var array<string, array<string, string>> Joomla's cache, by group and id: it lasts across requests, as the site's does */
+        public static array $cache = [];
+
+        /** @var array<string, int> The lifetime, in minutes, each cache group was last given */
+        public static array $cacheLifetimes = [];
+
         public static bool $cartEmptied = false;
         public static bool $cartSaved = false;
 
-        /** A shop connected to a project (merchant API version 2), in sandbox mode, with no order yet. */
+        /** A shop connected to a project (its shops' keys of the merchant API), in sandbox mode, with no order yet. */
         public static function reset(): void
         {
             self::$siteSecret         = self::SITE_SECRET;
@@ -222,6 +228,8 @@ namespace PaymenthoodChecks {
             self::$texts      = parse_ini_file(__DIR__ . '/../../language/en-GB/plg_vmpayment_paymenthood.ini', false, INI_SCANNER_RAW) ?: [];
             self::$http       = null;
             self::$transports = ['socket', 'curl', 'stream'];
+            self::$cache          = [];
+            self::$cacheLifetimes = [];
 
             // The vendor's currency alone (a check's own payment currency goes with the shop)
             \shopFunctions::$codes     = [];
@@ -266,27 +274,27 @@ namespace PaymenthoodChecks {
         }
 
         /**
-         * The connection as ConnectionStore keeps it: a connect's of the merchant API version 2, or, where $v2 is false,
-         * one a connect before 2.2.0 stored, with version 1's tokens and no shop ids.
+         * The connection as ConnectionStore keeps it: a connect's, of the shops' keys, or, where $keys is false, one a
+         * connect before 2.2.0 stored, with the tokens of the API the plugin used then and no shop ids.
          */
-        public static function connection(bool $v2 = true): array
+        public static function connection(bool $keys = true): array
         {
             return [
                 'project_id'                     => self::PROJECT_ID,
                 'project_name'                   => 'Check shop',
-                'site_url'                       => $v2 ? self::SITE_ROOT : '',
+                'site_url'                       => $keys ? self::SITE_ROOT : '',
                 'live_app_id'                    => self::LIVE_APP,
-                'live_token'                     => $v2 ? self::LIVE_KEY : self::LIVE_V1_TOKEN,
-                'live_shop_id'                   => $v2 ? self::LIVE_SHOP : '',
+                'live_token'                     => $keys ? self::LIVE_KEY : self::LIVE_OLD_TOKEN,
+                'live_shop_id'                   => $keys ? self::LIVE_SHOP : '',
                 'live_webhook_secret'            => self::LIVE_WEBHOOK_TOKEN,
                 'live_webhook_signing_secret'    => self::LIVE_SIGNING_SECRET,
-                'live_events'                    => $v2 ? '1' : '',
+                'live_events'                    => $keys ? '1' : '',
                 'sandbox_app_id'                 => self::SANDBOX_APP,
-                'sandbox_token'                  => $v2 ? self::SANDBOX_KEY : self::SANDBOX_V1_TOKEN,
-                'sandbox_shop_id'                => $v2 ? self::SANDBOX_SHOP : '',
+                'sandbox_token'                  => $keys ? self::SANDBOX_KEY : self::SANDBOX_OLD_TOKEN,
+                'sandbox_shop_id'                => $keys ? self::SANDBOX_SHOP : '',
                 'sandbox_webhook_secret'         => self::SANDBOX_WEBHOOK_TOKEN,
                 'sandbox_webhook_signing_secret' => self::SANDBOX_SIGNING_SECRET,
-                'sandbox_events'                 => $v2 ? '1' : '',
+                'sandbox_events'                 => $keys ? '1' : '',
             ];
         }
 
@@ -490,6 +498,39 @@ namespace PaymenthoodChecks {
         public function getDocument(): FakeDocument
         {
             return new FakeDocument();
+        }
+    }
+
+    /** Joomla's cache controller of a group, as far as the plugin's providers field uses it: whatever it stores, for as long as it lasts. */
+    final class FakeCache
+    {
+        private string $group;
+
+        public function __construct(string $group)
+        {
+            $this->group = $group;
+        }
+
+        public function setCaching($enabled): void
+        {
+        }
+
+        public function setLifeTime($minutes): void
+        {
+            World::$cacheLifetimes[$this->group] = (int) $minutes;
+        }
+
+        /** @return string|false */
+        public function get($id, $group = null)
+        {
+            return World::$cache[$this->group][(string) $id] ?? false;
+        }
+
+        public function store($data, $id, $group = null): bool
+        {
+            World::$cache[$this->group][(string) $id] = (string) $data;
+
+            return true;
         }
     }
 
@@ -1056,6 +1097,11 @@ namespace Joomla\CMS {
         public static function getDocument()
         {
             return new \PaymenthoodChecks\FakeDocument();
+        }
+
+        public static function getCache($group = '', $handler = 'callback', $storage = null)
+        {
+            return new \PaymenthoodChecks\FakeCache((string) $group);
         }
 
         /** Joomla's language: the plugin's en-GB file stands in for every one it loads. */
